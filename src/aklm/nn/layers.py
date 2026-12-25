@@ -83,19 +83,19 @@ class GELU(Module):
     """Tanh approximation to GELU, with its analytical derivative."""
 
     def __init__(self) -> None:
-        self._input: Array | None = None
+        self._cache: tuple[Array, Array] | None = None
 
     def forward(self, values: Array, *, training: bool = False) -> Array:
+        tanh = np.tanh((2 / np.pi) ** 0.5 * (values + 0.044715 * values**3))
         if training:
-            self._input = values
-        return 0.5 * values * (1 + np.tanh((2 / np.pi) ** 0.5 * (values + 0.044715 * values**3)))
+            self._cache = (values, tanh)
+        return 0.5 * values * (1 + tanh)
 
     def backward(self, grad: Array) -> Array:
-        if self._input is None:
+        if self._cache is None:
             raise RuntimeError("GELU backward requires a training forward.")
-        values, self._input = self._input, None
+        (values, tanh), self._cache = self._cache, None
         factor = (2 / np.pi) ** 0.5
-        tanh = np.tanh(factor * (values + 0.044715 * values**3))
         derivative = 0.5 * (1 + tanh) + 0.5 * values * (1 - tanh**2) * factor * (
             1 + 3 * 0.044715 * values**2
         )

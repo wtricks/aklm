@@ -7,6 +7,7 @@ import numpy as np
 from aklm.config import ModelConfig
 from aklm.model.gpt import GPT
 from aklm.nn.functional import cross_entropy
+from aklm.nn.layers import GELU
 
 
 def small_config() -> ModelConfig:
@@ -86,6 +87,29 @@ class ModelTests(unittest.TestCase):
         for inputs in (np.array([[8]]), np.array([[1.0]]), np.array([[1] * 5])):
             with self.subTest(inputs=inputs), self.assertRaises(ValueError):
                 model.forward(inputs)
+
+    def test_gelu_cache_lifecycle(self) -> None:
+        gelu = GELU()
+        ref = GELU()
+        x = np.array([[-1.5, -0.2, 0.3, 1.4]], dtype=np.float64)
+        grad = np.array([[0.5, -1.0, 2.0, -0.25]], dtype=np.float64)
+
+        # Inference alone must not populate the cache.
+        gelu.forward(x, training=False)
+        with self.assertRaises(RuntimeError):
+            gelu.backward(grad)
+
+        # Inference between training forward and backward must preserve the pending cache.
+        ref.forward(x, training=True)
+        expected = ref.backward(grad)
+        gelu.forward(x, training=True)
+        gelu.forward(x + 10.0, training=False)
+        actual = gelu.backward(grad)
+        np.testing.assert_array_equal(actual, expected)
+
+        # Cache is cleared after backward, so a second backward must fail.
+        with self.assertRaises(RuntimeError):
+            gelu.backward(grad)
 
 
 if __name__ == "__main__":
