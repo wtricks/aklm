@@ -34,6 +34,12 @@ assistant capabilities. To use your own authorized UTF-8 text, pass its path to
 `--data`. More commands and options are available through `aklm train --help` and
 `aklm generate --help`.
 
+Use `--validation-data` to evaluate a separate UTF-8 text file containing at least two
+bytes. Validation runs on the first and last steps and every `--eval-every` steps in
+between; the interval defaults to `--log-every`. `loss` measures the training batch
+before the optimizer update, and `val_loss` measures the mean loss per predicted byte
+across the validation file after the update.
+
 If NumPy is already installed, no package installation is necessary to run from source
 on Linux/macOS: prefix the above Python commands with `PYTHONPATH=src` and use
 `python -m aklm` instead of `aklm`.
