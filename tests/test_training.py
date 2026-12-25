@@ -15,6 +15,7 @@ from unittest.mock import patch
 import numpy as np
 
 from aklm.checkpoint import (
+    BestValidation,
     load_model,
     load_training_checkpoint,
     save_model,
@@ -832,6 +833,423 @@ class TrainingTests(unittest.TestCase):
                 model_int64.named_parameters(), resumed.model.named_parameters(), strict=True
             ):
                 np.testing.assert_array_equal(p_ref.value, p_res.value)
+
+    def _base_save_best_args(
+        self,
+        train_path: Path,
+        val_path: Path,
+        output_path: Path,
+        save_best_path: Path | None,
+        **overrides: object,
+    ) -> argparse.Namespace:
+        args: dict[str, object] = {
+            "data": train_path,
+            "output": output_path,
+            "validation_data": val_path,
+            "eval_every": 1,
+            "save_best": save_best_path,
+            "resume": None,
+            "checkpoint_every": 5,
+            "steps": 5,
+            "batch_size": 2,
+            "context": 8,
+            "dim": 8,
+            "heads": 2,
+            "layers": 1,
+            "hidden": 16,
+            "lr": 0.003,
+            "seed": 19,
+            "log_every": 5,
+        }
+        args.update(overrides)
+        return argparse.Namespace(**args)
+
+    def test_save_best_between_periodic_saves_ties_and_equivalence(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            train_path = root / "train.txt"
+            val_path = root / "val.txt"
+            out_no_best = root / "no_best.npz"
+            out_with_best = root / "with_best.npz"
+            best_path = root / "best.npz"
+            train_path.write_text("abcdefghijklmnopqrstuvwxyz" * 2, encoding="utf-8")
+            val_path.write_text("0123456789abcdefghij", encoding="utf-8")
+
+            # Steps 1..5 losses: lowest is at step 3 (between periodic saves), step 4 ties step 3.
+            losses = iter([2.0, 1.5, 1.0, 1.0, 1.8])
+            with (
+                patch("aklm.cli.evaluate_loss", side_effect=lambda *_: next(losses)),
+                redirect_stdout(io.StringIO()),
+            ):
+                train(
+                    self._base_save_best_args(
+                        train_path,
+                        val_path,
+                        out_with_best,
+                        best_path,
+                        checkpoint_every=5,
+                        steps=5,
+                    )
+                )
+
+            best_ckpt = load_training_checkpoint(best_path)
+            latest_ckpt = load_training_checkpoint(out_with_best)
+            self.assertEqual(best_ckpt.completed_steps, 3)
+            self.assertIsNotNone(best_ckpt.best)
+            assert best_ckpt.best is not None
+            self.assertEqual(best_ckpt.best.step, 3)
+            self.assertEqual(best_ckpt.best.val_loss, 1.0)
+            self.assertEqual(latest_ckpt.completed_steps, 5)
+            assert latest_ckpt.best is not None
+            self.assertEqual(latest_ckpt.best.step, 3)
+            self.assertEqual(latest_ckpt.best.val_loss, 1.0)
+
+            # Same seed without --save-best must produce identical weights, optimizer, and RNG.
+            with redirect_stdout(io.StringIO()):
+                train(
+                    self._base_save_best_args(
+                        train_path,
+                        val_path,
+                        out_no_best,
+                        None,
+                        checkpoint_every=5,
+                        steps=5,
+                    )
+                )
+            no_best_ckpt = load_training_checkpoint(out_no_best)
+            self.assertIsNone(no_best_ckpt.best)
+            self.assertEqual(
+                no_best_ckpt.rng.bit_generator.state, latest_ckpt.rng.bit_generator.state
+            )
+            for (_, p1), (_, p2) in zip(
+                no_best_ckpt.model.named_parameters(),
+                latest_ckpt.model.named_parameters(),
+                strict=True,
+            ):
+                np.testing.assert_array_equal(p1.value, p2.value)
+            for m1, m2 in zip(
+                no_best_ckpt.optimizer._first, latest_ckpt.optimizer._first, strict=True
+            ):
+                np.testing.assert_array_equal(m1, m2)
+            for v1, v2 in zip(
+                no_best_ckpt.optimizer._second, latest_ckpt.optimizer._second, strict=True
+            ):
+                np.testing.assert_array_equal(v1, v2)
+
+    def test_save_best_path_and_flag_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            train_path = root / "train.txt"
+            val_path = root / "val.txt"
+            out_path = root / "out.npz"
+            best_path = root / "best.npz"
+            train_path.write_text("abcdefghijklmnopqrstuvwxyz" * 2, encoding="utf-8")
+            val_path.write_text("0123456789abcdefghij", encoding="utf-8")
+
+            with self.assertRaisesRegex(ValueError, "requires --validation-data"):
+                train(
+                    self._base_save_best_args(
+                        train_path,
+                        val_path,
+                        out_path,
+                        best_path,
+                        validation_data=None,
+                        eval_every=None,
+                    )
+                )
+            for label, bad_best in (
+                ("output", out_path),
+                ("data", train_path),
+                ("validation-data", val_path),
+            ):
+                with self.subTest(collision=label), self.assertRaisesRegex(ValueError, "same file"):
+                    train(self._base_save_best_args(train_path, val_path, out_path, bad_best))
+
+            with self.assertRaisesRegex(ValueError, "same file"):
+                train(self._base_save_best_args(train_path, val_path, train_path, best_path))
+            with self.assertRaisesRegex(ValueError, "same file"):
+                train(self._base_save_best_args(train_path, val_path, val_path, best_path))
+
+            # Unrelated existing file at --save-best is rejected on fresh run.
+            best_path.write_bytes(b"unrelated")
+            with self.assertRaisesRegex(ValueError, "already exists"):
+                train(self._base_save_best_args(train_path, val_path, out_path, best_path))
+            self.assertEqual(best_path.read_bytes(), b"unrelated")
+
+    def test_save_best_interrupted_write_and_recovery_from_newer_best(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            train_path = root / "train.txt"
+            val_path = root / "val.txt"
+            latest_path = root / "latest.npz"
+            best_path = root / "best.npz"
+            recovered_best_path = root / "recovered_best.npz"
+            train_path.write_text("abcdefghijklmnopqrstuvwxyz" * 2, encoding="utf-8")
+            val_path.write_text("0123456789abcdefghij", encoding="utf-8")
+
+            # Periodic save at step 2; step 3 writes a new best; step 4 periodic save fails.
+            losses = iter([2.0, 1.5, 1.0, 1.2])
+            real_savez = np.savez_compressed
+            calls = 0
+
+            def fail_on_fifth_save(file: object, *args: object, **kwargs: object) -> object:
+                nonlocal calls
+                calls += 1
+                # Saves: 1=s1 best, 2=s2 best, 3=s2 periodic, 4=s3 best, 5=s4 periodic.
+                if calls == 5:
+                    file.write(b"partial")  # type: ignore[union-attr]
+                    file.flush()  # type: ignore[union-attr]
+                    raise OSError("Simulated write interruption")
+                return real_savez(file, *args, **kwargs)
+
+            with (
+                patch("aklm.cli.evaluate_loss", side_effect=lambda *_: next(losses)),
+                patch("aklm.checkpoint.np.savez_compressed", side_effect=fail_on_fifth_save),
+                redirect_stdout(io.StringIO()),
+                self.assertRaisesRegex(OSError, "Simulated write interruption"),
+            ):
+                train(
+                    self._base_save_best_args(
+                        train_path,
+                        val_path,
+                        latest_path,
+                        best_path,
+                        checkpoint_every=2,
+                        steps=4,
+                    )
+                )
+
+            self.assertEqual(list(root.glob("*.tmp")), [])
+            latest_before = latest_path.read_bytes()
+            best_before = best_path.read_bytes()
+            saved_best = load_training_checkpoint(best_path)
+            saved_latest = load_training_checkpoint(latest_path)
+            self.assertEqual(saved_latest.completed_steps, 2)
+            self.assertEqual(saved_best.completed_steps, 3)
+
+            # Resuming from the older latest checkpoint must fail and explain recovery.
+            with self.assertRaisesRegex(ValueError, "different --save-best"):
+                train(
+                    self._base_save_best_args(
+                        train_path,
+                        val_path,
+                        latest_path,
+                        best_path,
+                        resume=latest_path,
+                        steps=5,
+                        batch_size=None,
+                        context=None,
+                        dim=None,
+                        heads=None,
+                        layers=None,
+                        hidden=None,
+                        lr=None,
+                        seed=None,
+                    )
+                )
+            self.assertEqual(latest_path.read_bytes(), latest_before)
+            self.assertEqual(best_path.read_bytes(), best_before)
+
+            # Recover by resuming from the newer best checkpoint with a new absent --save-best.
+            with (
+                patch("aklm.cli.evaluate_loss", side_effect=[1.3, 1.4]),
+                redirect_stdout(io.StringIO()),
+            ):
+                train(
+                    self._base_save_best_args(
+                        train_path,
+                        val_path,
+                        latest_path,
+                        recovered_best_path,
+                        resume=best_path,
+                        steps=5,
+                        batch_size=None,
+                        context=None,
+                        dim=None,
+                        heads=None,
+                        layers=None,
+                        hidden=None,
+                        lr=None,
+                        seed=None,
+                    )
+                )
+
+            recovered = load_training_checkpoint(recovered_best_path)
+            final_latest = load_training_checkpoint(latest_path)
+            self.assertEqual(recovered.completed_steps, 3)
+            self.assertEqual(final_latest.completed_steps, 5)
+            assert final_latest.best is not None
+            self.assertEqual(final_latest.best.step, 3)
+            for (_, p1), (_, p2) in zip(
+                saved_best.model.named_parameters(),
+                recovered.model.named_parameters(),
+                strict=True,
+            ):
+                np.testing.assert_array_equal(p1.value, p2.value)
+
+    def test_save_best_resume_rejects_missing_unrelated_and_changed_val(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            train_path = root / "train.txt"
+            val_path = root / "val.txt"
+            latest_path = root / "latest.npz"
+            best_path = root / "best.npz"
+            missing_best = root / "missing.npz"
+            unrelated_best = root / "unrelated.npz"
+            train_path.write_text("abcdefghijklmnopqrstuvwxyz" * 2, encoding="utf-8")
+            val_path.write_text("0123456789abcdefghij", encoding="utf-8")
+            unrelated_best.write_bytes(b"unrelated-data")
+
+            with (
+                patch("aklm.cli.evaluate_loss", side_effect=[1.5, 2.0]),
+                redirect_stdout(io.StringIO()),
+            ):
+                train(
+                    self._base_save_best_args(
+                        train_path,
+                        val_path,
+                        latest_path,
+                        best_path,
+                        checkpoint_every=2,
+                        steps=2,
+                    )
+                )
+            latest_before = latest_path.read_bytes()
+            best_before = best_path.read_bytes()
+
+            def resume_ns(best_arg: Path | None) -> argparse.Namespace:
+                return self._base_save_best_args(
+                    train_path,
+                    val_path,
+                    latest_path,
+                    best_arg,
+                    resume=latest_path,
+                    steps=4,
+                    batch_size=None,
+                    context=None,
+                    dim=None,
+                    heads=None,
+                    layers=None,
+                    hidden=None,
+                    lr=None,
+                    seed=None,
+                )
+
+            # Missing best file on resume is rejected without modifying latest.
+            with self.assertRaisesRegex(ValueError, "does not exist"):
+                train(resume_ns(missing_best))
+            self.assertEqual(latest_path.read_bytes(), latest_before)
+
+            # Unrelated existing file at --save-best is rejected without modifying either file.
+            with self.assertRaises(ValueError):
+                train(resume_ns(unrelated_best))
+            self.assertEqual(latest_path.read_bytes(), latest_before)
+            self.assertEqual(unrelated_best.read_bytes(), b"unrelated-data")
+
+            # Changed validation text is rejected without modifying either file.
+            val_path.write_text("0123456789abcdefghij!", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "Validation data file has changed"):
+                train(resume_ns(best_path))
+            self.assertEqual(latest_path.read_bytes(), latest_before)
+            self.assertEqual(best_path.read_bytes(), best_before)
+
+            # Resuming without --save-best omits best metadata from new checkpoints.
+            with redirect_stdout(io.StringIO()):
+                train(resume_ns(None))
+            self.assertIsNone(load_training_checkpoint(latest_path).best)
+
+    def test_best_validation_metadata_validation(self) -> None:
+        model = tiny_model()
+        optimizer = AdamW(model.named_parameters())
+        rng = np.random.default_rng(0)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "ckpt.npz"
+            with self.assertRaisesRegex(ValueError, "best step"):
+                save_training_checkpoint(
+                    model,
+                    optimizer,
+                    path,
+                    completed_steps=0,
+                    batch_size=2,
+                    data_sha256="a" * 64,
+                    rng=rng,
+                    best=BestValidation(val_loss=1.0, step=1, validation_sha256="b" * 64),
+                )
+            with self.assertRaisesRegex(ValueError, "finite"):
+                save_training_checkpoint(
+                    model,
+                    optimizer,
+                    path,
+                    completed_steps=0,
+                    batch_size=2,
+                    data_sha256="a" * 64,
+                    rng=rng,
+                    best=BestValidation(val_loss=float("nan"), step=0, validation_sha256="b" * 64),
+                )
+
+    def test_newer_unrelated_best_checkpoint_rejected_without_recovery_advice(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            train_a = root / "train_a.txt"
+            train_b = root / "train_b.txt"
+            val_path = root / "val.txt"
+            latest_a = root / "latest_a.npz"
+            best_a = root / "best_a.npz"
+            latest_b = root / "latest_b.npz"
+            best_b = root / "best_b.npz"
+            train_a.write_text("abcdefghijklmnopqrstuvwxyz" * 2, encoding="utf-8")
+            train_b.write_text("zyxwvutsrqponmlkjihgfedcba" * 2, encoding="utf-8")
+            val_path.write_text("0123456789abcdefghij", encoding="utf-8")
+
+            # Run A: 2 steps, best loss 1.5 at step 2.
+            with (
+                patch("aklm.cli.evaluate_loss", side_effect=[2.0, 1.5]),
+                redirect_stdout(io.StringIO()),
+            ):
+                train(
+                    self._base_save_best_args(
+                        train_a, val_path, latest_a, best_a, checkpoint_every=2, steps=2
+                    )
+                )
+            # Run B (different training corpus): 4 steps, best loss 1.0 at step 4.
+            with (
+                patch("aklm.cli.evaluate_loss", side_effect=[2.0, 1.8, 1.4, 1.0]),
+                redirect_stdout(io.StringIO()),
+            ):
+                train(
+                    self._base_save_best_args(
+                        train_b, val_path, latest_b, best_b, checkpoint_every=4, steps=4
+                    )
+                )
+
+            latest_a_before = latest_a.read_bytes()
+            best_b_before = best_b.read_bytes()
+
+            with self.assertRaises(ValueError) as ctx:
+                train(
+                    self._base_save_best_args(
+                        train_a,
+                        val_path,
+                        latest_a,
+                        best_b,
+                        resume=latest_a,
+                        steps=5,
+                        batch_size=None,
+                        context=None,
+                        dim=None,
+                        heads=None,
+                        layers=None,
+                        hidden=None,
+                        lr=None,
+                        seed=None,
+                    )
+                )
+            message = str(ctx.exception)
+            self.assertIn("training checksum", message)
+            self.assertNotIn("Resume from", message)
+            self.assertNotIn("different --save-best", message)
+            self.assertEqual(latest_a.read_bytes(), latest_a_before)
+            self.assertEqual(best_b.read_bytes(), best_b_before)
 
 
 if __name__ == "__main__":

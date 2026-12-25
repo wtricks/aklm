@@ -48,7 +48,11 @@ the final step, without duplicating the write when the final step matches `N`). 
 `--resume PATH` with `--steps TOTAL` to continue training to a higher total step count;
 training data must match the checkpoint checksum, batch size/architecture/optimizer
 settings/RNG state are restored from the checkpoint, conflicting explicit overrides and
-`--seed` are rejected, and logging/validation flags remain configurable.
+`--seed` are rejected, and logging/validation flags remain configurable. Pass
+`--save-best PATH` with `--validation-data` to atomically save a resumable v2
+checkpoint whenever validation loss strictly improves (ties keep the earlier file).
+Fresh runs require an unused `--save-best` path; resumes with prior best metadata
+verify that the existing best file matches the resume checkpoint and validation text.
 
 If NumPy is already installed, no package installation is necessary to run from source
 on Linux/macOS: prefix the above Python commands with `PYTHONPATH=src` and use

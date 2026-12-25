@@ -20,6 +20,13 @@ TRAINING_SCHEMA_VERSION = 2
 
 
 @dataclass(frozen=True, slots=True)
+class BestValidation:
+    val_loss: float
+    step: int
+    validation_sha256: str
+
+
+@dataclass(frozen=True, slots=True)
 class TrainingCheckpoint:
     model: GPT
     optimizer: AdamW
@@ -27,6 +34,53 @@ class TrainingCheckpoint:
     batch_size: int
     data_sha256: str
     rng: np.random.Generator
+    best: BestValidation | None = None
+
+
+def _is_sha256_hex(value: Any) -> bool:
+    return (
+        isinstance(value, str)
+        and len(value) == 64
+        and all(ch in "0123456789abcdefABCDEF" for ch in value)
+    )
+
+
+def _validate_best_validation(best: BestValidation, *, completed_steps: int) -> BestValidation:
+    if isinstance(best.val_loss, bool) or not isinstance(best.val_loss, (int, float)):
+        raise ValueError("Invalid best val_loss in checkpoint.")
+    if not np.isfinite(best.val_loss):
+        raise ValueError("Best val_loss in checkpoint must be finite.")
+    if type(best.step) is not int or best.step < 0 or best.step > completed_steps:
+        raise ValueError("Invalid best step in checkpoint.")
+    if not _is_sha256_hex(best.validation_sha256):
+        raise ValueError("Invalid best validation_sha256 in checkpoint.")
+    return BestValidation(
+        val_loss=float(best.val_loss),
+        step=best.step,
+        validation_sha256=best.validation_sha256.lower(),
+    )
+
+
+def copy_file_atomically(source: Path, destination: Path) -> None:
+    """Copy source to destination atomically via a temporary file in destination's directory."""
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            dir=destination.parent,
+            prefix=f".{destination.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as stream:
+            tmp_path = Path(stream.name)
+            stream.write(source.read_bytes())
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(tmp_path, destination)
+        tmp_path = None
+    finally:
+        if tmp_path is not None and tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
 
 
 def _atomic_save_npz(path: Path, **arrays: Any) -> None:
@@ -129,6 +183,7 @@ def save_training_checkpoint(
     batch_size: int,
     data_sha256: str,
     rng: np.random.Generator,
+    best: BestValidation | None = None,
 ) -> None:
     """Save a v2 self-contained training checkpoint atomically."""
     if type(completed_steps) is not int or completed_steps < 0:
@@ -137,18 +192,23 @@ def save_training_checkpoint(
         raise ValueError("batch_size must be a positive integer.")
     if optimizer.steps != completed_steps:
         raise ValueError("Optimizer step count must match completed_steps.")
+    training_metadata: dict[str, Any] = {
+        "completed_steps": completed_steps,
+        "batch_size": batch_size,
+        "data_sha256": data_sha256,
+        "optimizer": None,
+        "rng_state": rng.bit_generator.state,
+    }
+    if best is not None:
+        validated_best = _validate_best_validation(best, completed_steps=completed_steps)
+        training_metadata["best"] = asdict(validated_best)
     opt_metadata, first, second = optimizer.state_dict()
+    training_metadata["optimizer"] = opt_metadata
     metadata = json.dumps(
         {
             "version": TRAINING_SCHEMA_VERSION,
             "config": asdict(model.config),
-            "training": {
-                "completed_steps": completed_steps,
-                "batch_size": batch_size,
-                "data_sha256": data_sha256,
-                "optimizer": opt_metadata,
-                "rng_state": rng.bit_generator.state,
-            },
+            "training": training_metadata,
         }
     )
     arrays: dict[str, Array] = {}
@@ -181,8 +241,23 @@ def load_training_checkpoint(path: Path) -> TrainingCheckpoint:
         if type(batch_size) is not int or batch_size <= 0:
             raise ValueError("Invalid batch_size in checkpoint.")
         data_sha256 = training.get("data_sha256")
-        if not isinstance(data_sha256, str) or len(data_sha256) != 64:
+        if not _is_sha256_hex(data_sha256):
             raise ValueError("Invalid training data checksum in checkpoint.")
+        best: BestValidation | None = None
+        if "best" in training:
+            raw_best = training["best"]
+            if not isinstance(raw_best, dict):
+                raise ValueError("Invalid best validation metadata in checkpoint.")
+            if not {"val_loss", "step", "validation_sha256"}.issubset(raw_best):
+                raise ValueError("Best validation metadata is missing required fields.")
+            best = _validate_best_validation(
+                BestValidation(
+                    val_loss=raw_best["val_loss"],
+                    step=raw_best["step"],
+                    validation_sha256=raw_best["validation_sha256"],
+                ),
+                completed_steps=completed_steps,
+            )
         opt_metadata = training.get("optimizer")
         if not isinstance(opt_metadata, dict):
             raise ValueError("Checkpoint is missing optimizer metadata.")
@@ -200,4 +275,5 @@ def load_training_checkpoint(path: Path) -> TrainingCheckpoint:
             batch_size=batch_size,
             data_sha256=data_sha256,
             rng=rng,
+            best=best,
         )
