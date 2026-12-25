@@ -10,6 +10,7 @@ import numpy as np
 
 from aklm.checkpoint import (
     BestValidation,
+    ForkMetadata,
     TrainingCheckpoint,
     copy_file_atomically,
     load_model,
@@ -34,6 +35,10 @@ def _read_text_and_sha256(path: Path) -> tuple[str, str]:
         return stream.read(), digest
 
 
+def _file_sha256(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
 def _check_resume_override(flag: str, provided: Any, expected: Any) -> None:
     if provided is not None and provided != expected:
         raise ValueError(f"--{flag} ({provided}) does not match checkpoint value ({expected}).")
@@ -42,6 +47,45 @@ def _check_resume_override(flag: str, provided: Any, expected: Any) -> None:
 def _check_no_path_alias(label_a: str, path_a: Path, label_b: str, path_b: Path) -> None:
     if path_a.resolve() == path_b.resolve():
         raise ValueError(f"--{label_a} and --{label_b} cannot refer to the same file.")
+
+
+def _optimizer_settings(optimizer: AdamW) -> tuple[float, float, float]:
+    return (optimizer.learning_rate, optimizer.weight_decay, optimizer.max_grad_norm)
+
+
+def _load_and_validate_source(
+    source_path: Path,
+    args: argparse.Namespace,
+    data_sha256: str,
+    *,
+    allow_lr_override: bool,
+) -> TrainingCheckpoint:
+    """Load a checkpoint and validate shared invariants for --resume and --fork."""
+    if args.seed is not None:
+        mode = "forking" if allow_lr_override else "resuming"
+        raise ValueError(
+            f"--seed cannot be specified when {mode}; RNG state is loaded from the checkpoint."
+        )
+    checkpoint = load_training_checkpoint(source_path)
+    if checkpoint.data_sha256 != data_sha256:
+        raise ValueError("Training data file has changed since the checkpoint was saved.")
+    config = checkpoint.model.config
+    _check_resume_override("batch-size", args.batch_size, checkpoint.batch_size)
+    _check_resume_override("context", args.context, config.context_length)
+    _check_resume_override("dim", args.dim, config.embedding_dim)
+    _check_resume_override("heads", args.heads, config.num_heads)
+    _check_resume_override("layers", args.layers, config.num_layers)
+    _check_resume_override("hidden", args.hidden, config.feedforward_dim)
+    if not allow_lr_override:
+        _check_resume_override("lr", args.lr, checkpoint.optimizer.learning_rate)
+    elif args.lr is not None and (not np.isfinite(args.lr) or args.lr <= 0):
+        raise ValueError("Learning rate must be finite and positive.")
+    if args.steps <= checkpoint.completed_steps:
+        raise ValueError(
+            f"Target steps ({args.steps}) must exceed completed steps "
+            f"({checkpoint.completed_steps})."
+        )
+    return checkpoint
 
 
 def _validate_existing_best(
@@ -77,6 +121,12 @@ def _validate_existing_best(
             mismatches.append("model configuration")
         if existing_best.batch_size != checkpoint.batch_size:
             mismatches.append("batch size")
+        if existing_best.fork != checkpoint.fork:
+            mismatches.append("fork metadata")
+        if _optimizer_settings(existing_best.optimizer) != _optimizer_settings(
+            checkpoint.optimizer
+        ):
+            mismatches.append("optimizer settings")
         if not (existing_best.best.val_loss < recorded.val_loss):
             mismatches.append("best val_loss is not strictly lower than previous best")
         if mismatches:
@@ -105,6 +155,10 @@ def _validate_existing_best(
         mismatches.append("model configuration")
     if existing_best.batch_size != checkpoint.batch_size:
         mismatches.append("batch size")
+    if existing_best.fork != checkpoint.fork:
+        mismatches.append("fork metadata")
+    if _optimizer_settings(existing_best.optimizer) != _optimizer_settings(checkpoint.optimizer):
+        mismatches.append("optimizer settings")
     if mismatches:
         raise ValueError(
             f"Best checkpoint ({save_best_path}) does not match resume checkpoint: "
@@ -129,9 +183,18 @@ def train(args: argparse.Namespace) -> None:
         raise ValueError("checkpoint-every must be positive.")
 
     resume_path: Path | None = getattr(args, "resume", None)
+    fork_path: Path | None = getattr(args, "fork", None)
+    if resume_path is not None and fork_path is not None:
+        raise ValueError("--fork and --resume cannot be used together.")
+
     _check_no_path_alias("output", args.output, "data", args.data)
     if args.validation_data is not None:
         _check_no_path_alias("output", args.output, "validation-data", args.validation_data)
+    if fork_path is not None:
+        _check_no_path_alias("fork", fork_path, "output", args.output)
+        _check_no_path_alias("fork", fork_path, "data", args.data)
+        if args.validation_data is not None:
+            _check_no_path_alias("fork", fork_path, "validation-data", args.validation_data)
     if save_best_path is not None:
         _check_no_path_alias("save-best", save_best_path, "output", args.output)
         _check_no_path_alias("save-best", save_best_path, "data", args.data)
@@ -141,6 +204,8 @@ def train(args: argparse.Namespace) -> None:
             )
         if resume_path is not None:
             _check_no_path_alias("save-best", save_best_path, "resume", resume_path)
+        if fork_path is not None:
+            _check_no_path_alias("save-best", save_best_path, "fork", fork_path)
 
     tokenizer = ByteTokenizer()
     data, data_sha256 = _read_text_and_sha256(args.data)
@@ -150,29 +215,13 @@ def train(args: argparse.Namespace) -> None:
         validation_text, validation_sha256 = _read_text_and_sha256(args.validation_data)
 
     best_state: BestValidation | None = None
+    fork_state: ForkMetadata | None = None
     copy_resume_to_best = False
 
     if resume_path is not None:
-        if args.seed is not None:
-            raise ValueError(
-                "--seed cannot be specified when resuming; RNG state is loaded from the checkpoint."
-            )
-        checkpoint = load_training_checkpoint(resume_path)
-        if checkpoint.data_sha256 != data_sha256:
-            raise ValueError("Training data file has changed since the checkpoint was saved.")
-        config = checkpoint.model.config
-        _check_resume_override("batch-size", args.batch_size, checkpoint.batch_size)
-        _check_resume_override("context", args.context, config.context_length)
-        _check_resume_override("dim", args.dim, config.embedding_dim)
-        _check_resume_override("heads", args.heads, config.num_heads)
-        _check_resume_override("layers", args.layers, config.num_layers)
-        _check_resume_override("hidden", args.hidden, config.feedforward_dim)
-        _check_resume_override("lr", args.lr, checkpoint.optimizer.learning_rate)
-        if args.steps <= checkpoint.completed_steps:
-            raise ValueError(
-                f"Target steps ({args.steps}) must exceed completed steps "
-                f"({checkpoint.completed_steps})."
-            )
+        checkpoint = _load_and_validate_source(
+            resume_path, args, data_sha256, allow_lr_override=False
+        )
         if save_best_path is not None and validation_sha256 is not None:
             best_state, copy_resume_to_best = _validate_existing_best(
                 checkpoint, resume_path, save_best_path, validation_sha256
@@ -180,8 +229,34 @@ def train(args: argparse.Namespace) -> None:
         model = checkpoint.model
         optimizer = checkpoint.optimizer
         batch_size = checkpoint.batch_size
-        context_length = config.context_length
+        context_length = model.config.context_length
         rng = checkpoint.rng
+        fork_state = checkpoint.fork
+        start_step = checkpoint.completed_steps + 1
+    elif fork_path is not None:
+        if args.output.exists():
+            raise ValueError(
+                f"--output destination already exists when using --fork: {args.output}"
+            )
+        if save_best_path is not None and save_best_path.exists():
+            raise ValueError(f"--save-best destination already exists: {save_best_path}")
+        source_sha256 = _file_sha256(fork_path)
+        checkpoint = _load_and_validate_source(fork_path, args, data_sha256, allow_lr_override=True)
+        source_lr = checkpoint.optimizer.learning_rate
+        new_lr = source_lr if args.lr is None else float(args.lr)
+        model = checkpoint.model
+        optimizer = checkpoint.optimizer
+        optimizer.learning_rate = new_lr
+        batch_size = checkpoint.batch_size
+        context_length = model.config.context_length
+        rng = checkpoint.rng
+        fork_state = ForkMetadata(
+            source_path=str(fork_path),
+            source_sha256=source_sha256,
+            source_completed_steps=checkpoint.completed_steps,
+            source_learning_rate=source_lr,
+            learning_rate=new_lr,
+        )
         start_step = checkpoint.completed_steps + 1
     else:
         if save_best_path is not None and save_best_path.exists():
@@ -264,6 +339,7 @@ def train(args: argparse.Namespace) -> None:
                 data_sha256=data_sha256,
                 rng=rng,
                 best=best_state,
+                fork=fork_state,
             )
             print(f"Saved best model: {save_best_path} (step={step}, val_loss={val_loss:.4f})")
         if step == args.steps or (checkpoint_every is not None and step % checkpoint_every == 0):
@@ -276,6 +352,7 @@ def train(args: argparse.Namespace) -> None:
                 data_sha256=data_sha256,
                 rng=rng,
                 best=best_state if save_best_path is not None else None,
+                fork=fork_state,
             )
     print(f"Saved model: {args.output}")
 
@@ -312,6 +389,15 @@ def main() -> None:
         ),
     )
     training.add_argument(
+        "--fork",
+        type=Path,
+        default=None,
+        help=(
+            "Fork a new run from a v2 training checkpoint (mutually exclusive with --resume; "
+            "only --lr may change, and --output/--save-best must be new paths)."
+        ),
+    )
+    training.add_argument(
         "--checkpoint-every",
         type=int,
         default=None,
@@ -336,49 +422,52 @@ def main() -> None:
         "--batch-size",
         type=int,
         default=None,
-        help="Training batch size (default: 4; loaded from checkpoint on resume).",
+        help="Training batch size (default: 4; loaded from checkpoint on resume/fork).",
     )
     training.add_argument(
         "--context",
         type=int,
         default=None,
-        help="Context length (default: 32; loaded from checkpoint on resume).",
+        help="Context length (default: 32; loaded from checkpoint on resume/fork).",
     )
     training.add_argument(
         "--dim",
         type=int,
         default=None,
-        help="Embedding dimension (default: 32; loaded from checkpoint on resume).",
+        help="Embedding dimension (default: 32; loaded from checkpoint on resume/fork).",
     )
     training.add_argument(
         "--heads",
         type=int,
         default=None,
-        help="Number of attention heads (default: 4; loaded from checkpoint on resume).",
+        help="Number of attention heads (default: 4; loaded from checkpoint on resume/fork).",
     )
     training.add_argument(
         "--layers",
         type=int,
         default=None,
-        help="Number of Transformer layers (default: 2; loaded from checkpoint on resume).",
+        help="Number of Transformer layers (default: 2; loaded from checkpoint on resume/fork).",
     )
     training.add_argument(
         "--hidden",
         type=int,
         default=None,
-        help="Feed-forward hidden dimension (default: 64; loaded from checkpoint on resume).",
+        help="Feed-forward hidden dimension (default: 64; loaded from checkpoint on resume/fork).",
     )
     training.add_argument(
         "--lr",
         type=float,
         default=None,
-        help="AdamW learning rate (default: 0.003; loaded from checkpoint on resume).",
+        help=(
+            "AdamW learning rate (default: 0.003; loaded from checkpoint on resume; "
+            "may be overridden on --fork)."
+        ),
     )
     training.add_argument(
         "--seed",
         type=int,
         default=None,
-        help="Random seed for fresh runs (default: 0; disallowed when resuming).",
+        help="Random seed for fresh runs (default: 0; disallowed when resuming or forking).",
     )
     training.add_argument("--log-every", type=int, default=25)
     training.add_argument(

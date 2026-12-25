@@ -16,6 +16,7 @@ import numpy as np
 
 from aklm.checkpoint import (
     BestValidation,
+    ForkMetadata,
     load_model,
     load_training_checkpoint,
     save_model,
@@ -1250,6 +1251,496 @@ class TrainingTests(unittest.TestCase):
             self.assertNotIn("different --save-best", message)
             self.assertEqual(latest_a.read_bytes(), latest_a_before)
             self.assertEqual(best_b.read_bytes(), best_b_before)
+
+    def test_fork_same_lr_matches_resume_and_branches_sample_same_batches(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            train_path = root / "train.txt"
+            src_path = root / "src.npz"
+            resumed_path = root / "resumed.npz"
+            fork_same_path = root / "fork_same.npz"
+            fork_low_path = root / "fork_low.npz"
+            train_path.write_text("abcdefghijklmnopqrstuvwxyz0123456789" * 2, encoding="utf-8")
+
+            with redirect_stdout(io.StringIO()):
+                train(
+                    self._base_save_best_args(
+                        train_path,
+                        train_path,
+                        src_path,
+                        None,
+                        validation_data=None,
+                        eval_every=None,
+                        checkpoint_every=4,
+                        steps=4,
+                        lr=0.003,
+                        seed=23,
+                    )
+                )
+            src_sha = hashlib.sha256(src_path.read_bytes()).hexdigest()
+
+            def run_branch(
+                *,
+                resume: Path | None,
+                fork: Path | None,
+                output: Path,
+                lr: float | None,
+            ) -> list[tuple[np.ndarray, np.ndarray]]:
+                batches: list[tuple[np.ndarray, np.ndarray]] = []
+                orig_step = Trainer.step
+
+                def record_step(
+                    self_tr: Trainer, inputs: np.ndarray, targets: np.ndarray
+                ) -> object:
+                    batches.append((inputs.copy(), targets.copy()))
+                    return orig_step(self_tr, inputs, targets)
+
+                with (
+                    patch.object(Trainer, "step", record_step),
+                    redirect_stdout(io.StringIO()),
+                ):
+                    train(
+                        self._base_save_best_args(
+                            train_path,
+                            train_path,
+                            output,
+                            None,
+                            validation_data=None,
+                            eval_every=None,
+                            resume=resume,
+                            fork=fork,
+                            checkpoint_every=8,
+                            steps=8,
+                            batch_size=None,
+                            context=None,
+                            dim=None,
+                            heads=None,
+                            layers=None,
+                            hidden=None,
+                            lr=lr,
+                            seed=None,
+                        )
+                    )
+                return batches
+
+            batches_resume = run_branch(resume=src_path, fork=None, output=resumed_path, lr=None)
+            batches_same = run_branch(resume=None, fork=src_path, output=fork_same_path, lr=None)
+            batches_low = run_branch(resume=None, fork=src_path, output=fork_low_path, lr=0.001)
+
+            self.assertEqual(len(batches_same), 4)
+            for (i1, t1), (i2, t2) in zip(batches_same, batches_low, strict=True):
+                np.testing.assert_array_equal(i1, i2)
+                np.testing.assert_array_equal(t1, t2)
+            for (i1, t1), (i2, t2) in zip(batches_resume, batches_same, strict=True):
+                np.testing.assert_array_equal(i1, i2)
+                np.testing.assert_array_equal(t1, t2)
+
+            resumed_ckpt = load_training_checkpoint(resumed_path)
+            same_ckpt = load_training_checkpoint(fork_same_path)
+            low_ckpt = load_training_checkpoint(fork_low_path)
+            self.assertEqual(
+                resumed_ckpt.rng.bit_generator.state, same_ckpt.rng.bit_generator.state
+            )
+            self.assertEqual(same_ckpt.rng.bit_generator.state, low_ckpt.rng.bit_generator.state)
+            self.assertEqual(low_ckpt.optimizer.learning_rate, 0.001)
+            self.assertIsNotNone(low_ckpt.fork)
+            assert low_ckpt.fork is not None
+            self.assertEqual(low_ckpt.fork.source_sha256, src_sha)
+            self.assertEqual(low_ckpt.fork.source_completed_steps, 4)
+            self.assertEqual(low_ckpt.fork.source_learning_rate, 0.003)
+            self.assertEqual(low_ckpt.fork.learning_rate, 0.001)
+
+            any_diff = False
+            for (_, p_res), (_, p_same), (_, p_low) in zip(
+                resumed_ckpt.model.named_parameters(),
+                same_ckpt.model.named_parameters(),
+                low_ckpt.model.named_parameters(),
+                strict=True,
+            ):
+                np.testing.assert_array_equal(p_res.value, p_same.value)
+                if not np.array_equal(p_same.value, p_low.value):
+                    any_diff = True
+            self.assertTrue(any_diff)
+
+    def test_fork_validation_independent_best_and_resume_preserves_fork(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            train_path = root / "train.txt"
+            val_path = root / "val.txt"
+            src_path = root / "src.npz"
+            src_best = root / "src_best.npz"
+            branch_out = root / "branch.npz"
+            branch_best = root / "branch_best.npz"
+            train_path.write_text("abcdefghijklmnopqrstuvwxyz0123456789" * 2, encoding="utf-8")
+            val_path.write_text("0123456789abcdefghij", encoding="utf-8")
+
+            with (
+                patch("aklm.cli.evaluate_loss", side_effect=[2.0, 1.5]),
+                redirect_stdout(io.StringIO()),
+            ):
+                train(
+                    self._base_save_best_args(
+                        train_path,
+                        val_path,
+                        src_path,
+                        src_best,
+                        checkpoint_every=2,
+                        steps=2,
+                    )
+                )
+            src_before = src_path.read_bytes()
+            src_best.unlink()  # Fork must not depend on the source best checkpoint.
+
+            def fork_ns(**overrides: object) -> argparse.Namespace:
+                base: dict[str, object] = {
+                    "fork": src_path,
+                    "checkpoint_every": 4,
+                    "steps": 4,
+                    "batch_size": None,
+                    "context": None,
+                    "dim": None,
+                    "heads": None,
+                    "layers": None,
+                    "hidden": None,
+                    "lr": 0.001,
+                    "seed": None,
+                }
+                base.update(overrides)
+                output = base.pop("output", branch_out)
+                return self._base_save_best_args(
+                    train_path,
+                    val_path,
+                    output,  # type: ignore[arg-type]
+                    branch_best,
+                    **base,
+                )
+
+            with self.assertRaisesRegex(ValueError, "mutually exclusive|cannot be used together"):
+                train(fork_ns(resume=src_path))
+            with self.assertRaisesRegex(ValueError, "seed"):
+                train(fork_ns(seed=0))
+            with self.assertRaisesRegex(ValueError, "batch-size"):
+                train(fork_ns(batch_size=5))
+            with self.assertRaisesRegex(ValueError, "Learning rate"):
+                train(fork_ns(lr=0.0))
+            with self.assertRaisesRegex(ValueError, "same file"):
+                train(fork_ns(output=src_path))
+            self.assertEqual(src_path.read_bytes(), src_before)
+
+            with (
+                patch("aklm.cli.evaluate_loss", side_effect=[3.0, 2.5]),
+                redirect_stdout(io.StringIO()),
+            ):
+                train(fork_ns())
+            self.assertEqual(src_path.read_bytes(), src_before)
+            branch_ckpt = load_training_checkpoint(branch_out)
+            branch_best_ckpt = load_training_checkpoint(branch_best)
+            self.assertIsNotNone(branch_ckpt.fork)
+            self.assertEqual(branch_ckpt.fork, branch_best_ckpt.fork)
+            assert branch_best_ckpt.best is not None
+            self.assertEqual(branch_best_ckpt.best.step, 4)
+
+            # Strict resume on the forked branch preserves fork metadata on output and best.
+            with (
+                patch("aklm.cli.evaluate_loss", side_effect=[2.0, 2.2]),
+                redirect_stdout(io.StringIO()),
+            ):
+                train(
+                    self._base_save_best_args(
+                        train_path,
+                        val_path,
+                        branch_out,
+                        branch_best,
+                        resume=branch_out,
+                        checkpoint_every=6,
+                        steps=6,
+                        batch_size=None,
+                        context=None,
+                        dim=None,
+                        heads=None,
+                        layers=None,
+                        hidden=None,
+                        lr=None,
+                        seed=None,
+                    )
+                )
+            resumed_out = load_training_checkpoint(branch_out)
+            resumed_best = load_training_checkpoint(branch_best)
+            self.assertEqual(resumed_out.fork, branch_ckpt.fork)
+            self.assertEqual(resumed_best.fork, branch_ckpt.fork)
+
+    def test_resume_rejects_newer_best_from_other_lr_branch(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            train_path = root / "train.txt"
+            val_path = root / "val.txt"
+            src_path = root / "src.npz"
+            b1_out = root / "b1.npz"
+            b1_best = root / "b1_best.npz"
+            b2_out = root / "b2.npz"
+            b2_best = root / "b2_best.npz"
+            train_path.write_text("abcdefghijklmnopqrstuvwxyz0123456789" * 2, encoding="utf-8")
+            val_path.write_text("0123456789abcdefghij", encoding="utf-8")
+
+            with redirect_stdout(io.StringIO()):
+                train(
+                    self._base_save_best_args(
+                        train_path,
+                        val_path,
+                        src_path,
+                        None,
+                        validation_data=None,
+                        eval_every=None,
+                        checkpoint_every=2,
+                        steps=2,
+                        lr=0.003,
+                    )
+                )
+            with (
+                patch("aklm.cli.evaluate_loss", side_effect=[2.0, 1.5]),
+                redirect_stdout(io.StringIO()),
+            ):
+                train(
+                    self._base_save_best_args(
+                        train_path,
+                        val_path,
+                        b1_out,
+                        b1_best,
+                        fork=src_path,
+                        checkpoint_every=4,
+                        steps=4,
+                        batch_size=None,
+                        context=None,
+                        dim=None,
+                        heads=None,
+                        layers=None,
+                        hidden=None,
+                        lr=0.003,
+                        seed=None,
+                    )
+                )
+            with (
+                patch("aklm.cli.evaluate_loss", side_effect=[1.9, 1.8, 1.0]),
+                redirect_stdout(io.StringIO()),
+            ):
+                train(
+                    self._base_save_best_args(
+                        train_path,
+                        val_path,
+                        b2_out,
+                        b2_best,
+                        fork=src_path,
+                        checkpoint_every=5,
+                        steps=5,
+                        batch_size=None,
+                        context=None,
+                        dim=None,
+                        heads=None,
+                        layers=None,
+                        hidden=None,
+                        lr=0.001,
+                        seed=None,
+                    )
+                )
+
+            b1_before = b1_out.read_bytes()
+            b2_best_before = b2_best.read_bytes()
+            with self.assertRaises(ValueError) as ctx:
+                train(
+                    self._base_save_best_args(
+                        train_path,
+                        val_path,
+                        b1_out,
+                        b2_best,
+                        resume=b1_out,
+                        steps=6,
+                        batch_size=None,
+                        context=None,
+                        dim=None,
+                        heads=None,
+                        layers=None,
+                        hidden=None,
+                        lr=None,
+                        seed=None,
+                    )
+                )
+            msg = str(ctx.exception)
+            self.assertIn("fork metadata", msg)
+            self.assertIn("optimizer settings", msg)
+            self.assertNotIn("Resume from", msg)
+            self.assertNotIn("different --save-best", msg)
+            self.assertEqual(b1_out.read_bytes(), b1_before)
+            self.assertEqual(b2_best.read_bytes(), b2_best_before)
+
+    def test_fork_metadata_validation(self) -> None:
+        model = tiny_model()
+        optimizer = AdamW(model.named_parameters(), learning_rate=0.001)
+        rng = np.random.default_rng(0)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "ckpt.npz"
+            with self.assertRaisesRegex(ValueError, "learning_rate"):
+                save_training_checkpoint(
+                    model,
+                    optimizer,
+                    path,
+                    completed_steps=0,
+                    batch_size=2,
+                    data_sha256="a" * 64,
+                    rng=rng,
+                    fork=ForkMetadata(
+                        source_path="src.npz",
+                        source_sha256="b" * 64,
+                        source_completed_steps=0,
+                        source_learning_rate=0.003,
+                        learning_rate=0.002,
+                    ),
+                )
+            with self.assertRaisesRegex(ValueError, "source_completed_steps"):
+                save_training_checkpoint(
+                    model,
+                    optimizer,
+                    path,
+                    completed_steps=0,
+                    batch_size=2,
+                    data_sha256="a" * 64,
+                    rng=rng,
+                    fork=ForkMetadata(
+                        source_path="src.npz",
+                        source_sha256="b" * 64,
+                        source_completed_steps=1,
+                        source_learning_rate=0.003,
+                        learning_rate=0.001,
+                    ),
+                )
+
+    def test_fork_rejects_invalid_options_and_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            train_path = root / "train.txt"
+            changed_train_path = root / "train_changed.txt"
+            val_path = root / "val.txt"
+            src_path = root / "src.npz"
+            existing_out = root / "existing_out.npz"
+            existing_best = root / "existing_best.npz"
+            train_path.write_text("abcdefghijklmnopqrstuvwxyz0123456789" * 2, encoding="utf-8")
+            changed_train_path.write_text(
+                "abcdefghijklmnopqrstuvwxyz0123456789" * 2 + "!", encoding="utf-8"
+            )
+            val_path.write_text("0123456789abcdefghij", encoding="utf-8")
+            existing_out.write_bytes(b"keep-existing-out")
+            existing_best.write_bytes(b"keep-existing-best")
+
+            with redirect_stdout(io.StringIO()):
+                train(
+                    self._base_save_best_args(
+                        train_path,
+                        val_path,
+                        src_path,
+                        None,
+                        validation_data=None,
+                        eval_every=None,
+                        checkpoint_every=2,
+                        steps=2,
+                        batch_size=2,
+                        context=8,
+                        dim=8,
+                        heads=2,
+                        layers=1,
+                        hidden=16,
+                        lr=0.003,
+                        seed=29,
+                    )
+                )
+            src_before = src_path.read_bytes()
+
+            cases: list[tuple[str, dict[str, object], str]] = [
+                ("resume_with_fork", {"resume": src_path}, "cannot be used together"),
+                ("explicit_seed", {"seed": 0}, "seed"),
+                ("lr_zero", {"lr": 0.0}, "Learning rate"),
+                ("lr_negative", {"lr": -0.001}, "Learning rate"),
+                ("lr_nan", {"lr": float("nan")}, "Learning rate"),
+                ("lr_inf", {"lr": float("inf")}, "Learning rate"),
+                ("conflict_batch_size", {"batch_size": 3}, "batch-size"),
+                ("conflict_context", {"context": 16}, "context"),
+                ("conflict_dim", {"dim": 16}, "dim"),
+                ("conflict_heads", {"heads": 4}, "heads"),
+                ("conflict_layers", {"layers": 2}, "layers"),
+                ("conflict_hidden", {"hidden": 32}, "hidden"),
+                ("changed_data", {"data": changed_train_path}, "changed"),
+                ("steps_equal", {"steps": 2}, "Target steps"),
+                ("steps_less", {"steps": 1}, "Target steps"),
+                ("existing_output", {"output": existing_out}, "already exists"),
+                ("existing_save_best", {"save_best": existing_best}, "already exists"),
+                ("alias_output_fork", {"output": src_path}, "same file"),
+                ("alias_best_fork", {"save_best": src_path}, "same file"),
+                ("alias_output_data", {"output": train_path}, "same file"),
+                ("alias_output_val", {"output": val_path}, "same file"),
+                ("alias_best_data", {"save_best": train_path}, "same file"),
+                ("alias_best_val", {"save_best": val_path}, "same file"),
+            ]
+
+            for index, (label, overrides, pattern) in enumerate(cases):
+                fresh_out = root / f"out_{index}.npz"
+                fresh_best = root / f"best_{index}.npz"
+                ns_kwargs: dict[str, object] = {
+                    "data": train_path,
+                    "output": fresh_out,
+                    "validation_data": val_path,
+                    "eval_every": 1,
+                    "save_best": fresh_best,
+                    "resume": None,
+                    "fork": src_path,
+                    "checkpoint_every": 4,
+                    "steps": 4,
+                    "batch_size": None,
+                    "context": None,
+                    "dim": None,
+                    "heads": None,
+                    "layers": None,
+                    "hidden": None,
+                    "lr": 0.001,
+                    "seed": None,
+                    "log_every": 2,
+                }
+                ns_kwargs.update(overrides)
+                with (
+                    self.subTest(case=label),
+                    self.assertRaisesRegex(ValueError, pattern),
+                ):
+                    train(argparse.Namespace(**ns_kwargs))
+                self.assertEqual(src_path.read_bytes(), src_before)
+                self.assertEqual(existing_out.read_bytes(), b"keep-existing-out")
+                self.assertEqual(existing_best.read_bytes(), b"keep-existing-best")
+                self.assertFalse(fresh_out.exists())
+                self.assertFalse(fresh_best.exists())
+
+            # Also test --output aliasing --save-best directly.
+            alias_path = root / "alias_out_best.npz"
+            with self.assertRaisesRegex(ValueError, "same file"):
+                train(
+                    argparse.Namespace(
+                        data=train_path,
+                        output=alias_path,
+                        validation_data=val_path,
+                        eval_every=1,
+                        save_best=alias_path,
+                        resume=None,
+                        fork=src_path,
+                        checkpoint_every=4,
+                        steps=4,
+                        batch_size=None,
+                        context=None,
+                        dim=None,
+                        heads=None,
+                        layers=None,
+                        hidden=None,
+                        lr=0.001,
+                        seed=None,
+                        log_every=2,
+                    )
+                )
+            self.assertEqual(src_path.read_bytes(), src_before)
+            self.assertFalse(alias_path.exists())
 
 
 if __name__ == "__main__":

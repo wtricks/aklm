@@ -27,6 +27,15 @@ class BestValidation:
 
 
 @dataclass(frozen=True, slots=True)
+class ForkMetadata:
+    source_path: str
+    source_sha256: str
+    source_completed_steps: int
+    source_learning_rate: float
+    learning_rate: float
+
+
+@dataclass(frozen=True, slots=True)
 class TrainingCheckpoint:
     model: GPT
     optimizer: AdamW
@@ -35,6 +44,7 @@ class TrainingCheckpoint:
     data_sha256: str
     rng: np.random.Generator
     best: BestValidation | None = None
+    fork: ForkMetadata | None = None
 
 
 def _is_sha256_hex(value: Any) -> bool:
@@ -58,6 +68,41 @@ def _validate_best_validation(best: BestValidation, *, completed_steps: int) -> 
         val_loss=float(best.val_loss),
         step=best.step,
         validation_sha256=best.validation_sha256.lower(),
+    )
+
+
+def _validate_fork_metadata(
+    fork: ForkMetadata,
+    *,
+    completed_steps: int,
+    optimizer_learning_rate: float,
+) -> ForkMetadata:
+    if not isinstance(fork.source_path, str) or not fork.source_path:
+        raise ValueError("Invalid fork source_path in checkpoint.")
+    if not _is_sha256_hex(fork.source_sha256):
+        raise ValueError("Invalid fork source_sha256 in checkpoint.")
+    if (
+        type(fork.source_completed_steps) is not int
+        or fork.source_completed_steps < 0
+        or fork.source_completed_steps > completed_steps
+    ):
+        raise ValueError("Invalid fork source_completed_steps in checkpoint.")
+    for label, value in (
+        ("source_learning_rate", fork.source_learning_rate),
+        ("learning_rate", fork.learning_rate),
+    ):
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError(f"Invalid fork {label} in checkpoint.")
+        if not np.isfinite(value) or value <= 0:
+            raise ValueError(f"Invalid fork {label} in checkpoint.")
+    if float(fork.learning_rate) != float(optimizer_learning_rate):
+        raise ValueError("Fork learning_rate does not match optimizer learning_rate.")
+    return ForkMetadata(
+        source_path=fork.source_path,
+        source_sha256=fork.source_sha256.lower(),
+        source_completed_steps=fork.source_completed_steps,
+        source_learning_rate=float(fork.source_learning_rate),
+        learning_rate=float(fork.learning_rate),
     )
 
 
@@ -184,6 +229,7 @@ def save_training_checkpoint(
     data_sha256: str,
     rng: np.random.Generator,
     best: BestValidation | None = None,
+    fork: ForkMetadata | None = None,
 ) -> None:
     """Save a v2 self-contained training checkpoint atomically."""
     if type(completed_steps) is not int or completed_steps < 0:
@@ -202,6 +248,13 @@ def save_training_checkpoint(
     if best is not None:
         validated_best = _validate_best_validation(best, completed_steps=completed_steps)
         training_metadata["best"] = asdict(validated_best)
+    if fork is not None:
+        validated_fork = _validate_fork_metadata(
+            fork,
+            completed_steps=completed_steps,
+            optimizer_learning_rate=optimizer.learning_rate,
+        )
+        training_metadata["fork"] = asdict(validated_fork)
     opt_metadata, first, second = optimizer.state_dict()
     training_metadata["optimizer"] = opt_metadata
     metadata = json.dumps(
@@ -268,6 +321,31 @@ def load_training_checkpoint(path: Path) -> TrainingCheckpoint:
         first = [archive[f"opt.m.{name}"] for name in parameters]
         second = [archive[f"opt.v.{name}"] for name in parameters]
         optimizer.load_state_dict(opt_metadata, first, second)
+        fork: ForkMetadata | None = None
+        if "fork" in training:
+            raw_fork = training["fork"]
+            if not isinstance(raw_fork, dict):
+                raise ValueError("Invalid fork metadata in checkpoint.")
+            required_fork = {
+                "source_path",
+                "source_sha256",
+                "source_completed_steps",
+                "source_learning_rate",
+                "learning_rate",
+            }
+            if not required_fork.issubset(raw_fork):
+                raise ValueError("Fork metadata is missing required fields.")
+            fork = _validate_fork_metadata(
+                ForkMetadata(
+                    source_path=raw_fork["source_path"],
+                    source_sha256=raw_fork["source_sha256"],
+                    source_completed_steps=raw_fork["source_completed_steps"],
+                    source_learning_rate=raw_fork["source_learning_rate"],
+                    learning_rate=raw_fork["learning_rate"],
+                ),
+                completed_steps=completed_steps,
+                optimizer_learning_rate=optimizer.learning_rate,
+            )
         return TrainingCheckpoint(
             model=model,
             optimizer=optimizer,
@@ -276,4 +354,5 @@ def load_training_checkpoint(path: Path) -> TrainingCheckpoint:
             data_sha256=data_sha256,
             rng=rng,
             best=best,
+            fork=fork,
         )

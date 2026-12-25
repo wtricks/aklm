@@ -54,6 +54,27 @@ checkpoint whenever validation loss strictly improves (ties keep the earlier fil
 Fresh runs require an unused `--save-best` path; resumes with prior best metadata
 verify that the existing best file matches the resume checkpoint and validation text.
 
+To compare learning rates from the same saved state without modifying the source
+checkpoint, use `--fork PATH` (mutually exclusive with `--resume`; only `--lr` may
+change, and `--output` / `--save-best` must be new paths). Each fork records its
+parent checkpoint SHA-256 and tracks `--save-best` independently:
+
+```sh
+aklm train --data artifacts/holmes/train.txt \
+  --validation-data artifacts/holmes/validation.txt \
+  --fork artifacts/holmes-wide-20k/latest.npz \
+  --steps 25000 --eval-every 250 --checkpoint-every 500 \
+  --output artifacts/holmes-branch-lr3e-3/latest.npz \
+  --save-best artifacts/holmes-branch-lr3e-3/best.npz
+
+aklm train --data artifacts/holmes/train.txt \
+  --validation-data artifacts/holmes/validation.txt \
+  --fork artifacts/holmes-wide-20k/latest.npz \
+  --lr 0.001 --steps 25000 --eval-every 250 --checkpoint-every 500 \
+  --output artifacts/holmes-branch-lr1e-3/latest.npz \
+  --save-best artifacts/holmes-branch-lr1e-3/best.npz
+```
+
 If NumPy is already installed, no package installation is necessary to run from source
 on Linux/macOS: prefix the above Python commands with `PYTHONPATH=src` and use
 `python -m aklm` instead of `aklm`.
