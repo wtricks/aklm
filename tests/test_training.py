@@ -1938,6 +1938,142 @@ class TrainingTests(unittest.TestCase):
                     )
                 )
 
+    def test_generate_context_length_byte_bpe_limits_and_long_prompt(self) -> None:
+        byte_cfg = ModelConfig(
+            vocab_size=256,
+            context_length=6,
+            embedding_dim=8,
+            num_heads=2,
+            num_layers=1,
+            feedforward_dim=16,
+        )
+        byte_model = GPT(byte_cfg, seed=5)
+        byte_tok = ByteTokenizer()
+        long_prompt = byte_tok.encode("abcdefghij")
+
+        # Default matches explicit full context exactly.
+        default_out = generate(
+            byte_model, long_prompt, max_new_tokens=4, temperature=0.8, top_k=10, seed=3
+        )
+        explicit_full_out = generate(
+            byte_model,
+            long_prompt,
+            max_new_tokens=4,
+            temperature=0.8,
+            top_k=10,
+            seed=3,
+            context_length=6,
+        )
+        self.assertEqual(default_out, explicit_full_out)
+        self.assertEqual(default_out[: len(long_prompt)], long_prompt)
+
+        # Invalid context_length values rejected.
+        for bad in (0, -1, 7, True, False, 2.5):
+            with self.subTest(context_length=bad), self.assertRaises(ValueError):
+                generate(
+                    byte_model,
+                    long_prompt,
+                    max_new_tokens=1,
+                    context_length=bad,  # type: ignore[arg-type]
+                )
+
+        # Long prompt with context_length=3 feeds only the last 3 tokens on every step.
+        seen_shapes: list[tuple[int, ...]] = []
+        seen_first: np.ndarray | None = None
+        orig_forward = byte_model.forward
+
+        def spy_forward(tokens: np.ndarray, *, training: bool = False) -> np.ndarray:
+            nonlocal seen_first
+            seen_shapes.append(tokens.shape)
+            if seen_first is None:
+                seen_first = tokens.copy()
+            return orig_forward(tokens, training=training)
+
+        with patch.object(byte_model, "forward", spy_forward):
+            short_ctx_out = generate(
+                byte_model,
+                long_prompt,
+                max_new_tokens=3,
+                temperature=0.0,
+                context_length=3,
+            )
+        self.assertEqual(seen_shapes, [(1, 3), (1, 3), (1, 3)])
+        assert seen_first is not None
+        np.testing.assert_array_equal(seen_first, np.array([long_prompt[-3:]]))
+        self.assertEqual(short_ctx_out[: len(long_prompt)], long_prompt)
+        self.assertEqual(len(short_ctx_out), len(long_prompt) + 3)
+
+        # BPE checkpoint round-trip through CLI infer() with --context.
+        bpe_tok = BPETokenizer([(ord("a"), ord("b")), (ord("c"), ord("d"))])
+        bpe_model = GPT(
+            ModelConfig(
+                vocab_size=bpe_tok.vocab_size,
+                context_length=6,
+                embedding_dim=8,
+                num_heads=2,
+                num_layers=1,
+                feedforward_dim=16,
+            ),
+            seed=9,
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            bpe_path = Path(directory) / "bpe.npz"
+            save_model(bpe_model, bpe_path, tokenizer=bpe_tok)
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                infer(
+                    argparse.Namespace(
+                        model=bpe_path,
+                        prompt="abcd",
+                        tokens=3,
+                        temperature=0.0,
+                        top_k=None,
+                        seed=0,
+                        context=2,
+                    )
+                )
+            expected = bpe_tok.decode(
+                generate(
+                    bpe_model,
+                    bpe_tok.encode("abcd"),
+                    max_new_tokens=3,
+                    temperature=0.0,
+                    context_length=2,
+                )
+            )
+            self.assertEqual(buf.getvalue(), expected + "\n")
+
+    def test_generate_context_8_matches_bpe16_reference_samples(self) -> None:
+        ckpt_path = Path("artifacts/holmes-bpe16-matched/latest.npz")
+        samples_path = Path("artifacts/holmes-bpe16-generation/samples.txt")
+        if not ckpt_path.exists() or not samples_path.exists():
+            self.skipTest("Reference BPE-16 artifacts not present.")
+        model, tokenizer = load_model_with_tokenizer(ckpt_path)
+        ckpt = load_training_checkpoint(ckpt_path)
+        self.assertEqual(ckpt.completed_steps, 32322)
+        text = samples_path.read_text(encoding="utf-8")
+        first_block = text.split("\n\n")[0].splitlines()
+        # Header: "seed 0 prompt Holmes said"
+        header = first_block[0]
+        self.assertEqual(header, "seed 0 prompt Holmes said")
+        prompt_text = "Holmes said"
+        ref_line = first_block[1]
+        self.assertTrue(ref_line.startswith("8 "))
+        ref_prefix = ref_line[2:]
+        # Generate enough tokens to cover the reference sample prefix.
+        prompt_ids = tokenizer.encode(prompt_text)
+        out_ids = generate(
+            model,
+            prompt_ids,
+            max_new_tokens=120,
+            temperature=1.0,
+            top_k=10,
+            seed=0,
+            context_length=8,
+        )
+        generated_text = tokenizer.decode(out_ids)
+        self.assertTrue(generated_text.startswith(ref_prefix))
+
 
 if __name__ == "__main__":
     unittest.main()

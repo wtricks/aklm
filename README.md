@@ -32,7 +32,9 @@ aklm generate --model artifacts/tiny.npz --prompt "The sun" --tokens 60 --temper
 The sample corpus demonstrates learning a repeated pattern, not general knowledge or
 assistant capabilities. To use your own authorized UTF-8 text, pass its path to
 `--data`. More commands and options are available through `aklm train --help` and
-`aklm generate --help`.
+`aklm generate --help`. Pass `--context N` to `aklm generate` to cap each prediction
+to the last `N` tokens (`1` through the model's context length; defaults to full context)
+while still returning the full original prompt followed by the generated tokens.
 
 Use `--validation-data` to evaluate a separate UTF-8 text file containing at least two
 bytes. Validation runs on the first and last steps and every `--eval-every` steps in

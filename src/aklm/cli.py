@@ -416,6 +416,7 @@ def infer(args: argparse.Namespace) -> None:
         temperature=args.temperature,
         top_k=args.top_k,
         seed=args.seed,
+        context_length=getattr(args, "context", None),
     )
     print(tokenizer.decode(tokens))
 
@@ -554,6 +555,15 @@ def main() -> None:
     generation.add_argument("--tokens", type=int, default=50)
     generation.add_argument("--temperature", type=float, default=0.8)
     generation.add_argument("--top-k", type=int, default=None)
+    generation.add_argument(
+        "--context",
+        type=int,
+        default=None,
+        help=(
+            "Number of trailing tokens used for each prediction "
+            "(1 through model context length; default: full checkpoint context)."
+        ),
+    )
     generation.add_argument("--seed", type=int, default=0)
     generation.set_defaults(handler=infer)
     args = parser.parse_args()
