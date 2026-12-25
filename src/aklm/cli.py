@@ -97,7 +97,7 @@ def train(args: argparse.Namespace) -> None:
         rng = np.random.default_rng(seed)
         start_step = 1
 
-    dataset = TokenDataset(np.array(tokenizer.encode(data), dtype=np.int64), context_length)
+    dataset = TokenDataset(tokenizer.encode_array(data), context_length)
     if dataset.tokens.size <= context_length:
         raise ValueError("Training dataset must contain more tokens than the context length.")
 
@@ -105,9 +105,7 @@ def train(args: argparse.Namespace) -> None:
     eval_every: int | None = None
     if args.validation_data is not None:
         validation_text = args.validation_data.read_text(encoding="utf-8")
-        validation_dataset = TokenDataset(
-            np.array(tokenizer.encode(validation_text), dtype=np.int64), context_length
-        )
+        validation_dataset = TokenDataset(tokenizer.encode_array(validation_text), context_length)
         eval_every = args.log_every if args.eval_every is None else args.eval_every
 
     trainer = Trainer(model, optimizer)

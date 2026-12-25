@@ -1,6 +1,7 @@
 """Training, tokenization, generation, and serialization tests."""
 
 import argparse
+import hashlib
 import io
 import json
 import subprocess
@@ -721,6 +722,116 @@ class TrainingTests(unittest.TestCase):
                 full_ckpt.optimizer._second, resumed_ckpt.optimizer._second, strict=True
             ):
                 np.testing.assert_array_equal(v1, v2)
+
+    def test_encode_array_multilingual_and_utf8_validation(self) -> None:
+        tokenizer = ByteTokenizer()
+        phrase = "Hello, नमस्ते, 日本語 🌍\r\n"
+        encoded_list = tokenizer.encode(phrase)
+        encoded_arr = tokenizer.encode_array(phrase)
+        self.assertEqual(encoded_arr.dtype, np.uint8)
+        np.testing.assert_array_equal(encoded_arr, np.array(encoded_list, dtype=np.uint8))
+        self.assertEqual(tokenizer.decode(encoded_arr.tolist()), phrase)
+        with self.assertRaises(UnicodeEncodeError):
+            tokenizer.encode_array("\ud800")
+
+    def test_encode_array_matches_int64_training_and_resumes_prechange_checkpoint(self) -> None:
+        tokenizer = ByteTokenizer()
+        text = "Hello, नमस्ते! The sun rises.\r\n" * 3
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            train_path = root / "train.txt"
+            prechange_ckpt = root / "prechange.npz"
+            cli_ckpt = root / "cli.npz"
+            train_path.write_bytes(text.encode("utf-8"))
+            raw = train_path.read_bytes()
+            sha = hashlib.sha256(raw).hexdigest()
+            normalized = text.replace("\r\n", "\n")
+
+            config = ModelConfig(
+                context_length=8,
+                embedding_dim=8,
+                num_heads=2,
+                num_layers=1,
+                feedforward_dim=16,
+            )
+            # Simulate a run using the pre-change int64 token array.
+            ds_int64 = TokenDataset(
+                np.array(tokenizer.encode(normalized), dtype=np.int64), config.context_length
+            )
+            model_int64 = GPT(config, seed=13)
+            opt_int64 = AdamW(model_int64.named_parameters(), learning_rate=0.003)
+            trainer_int64 = Trainer(model_int64, opt_int64)
+            rng_int64 = np.random.default_rng(13)
+            for step in range(1, 11):
+                trainer_int64.step(*ds_int64.batch(3, rng_int64))
+                if step == 4:
+                    save_training_checkpoint(
+                        model_int64,
+                        opt_int64,
+                        prechange_ckpt,
+                        completed_steps=4,
+                        batch_size=3,
+                        data_sha256=sha,
+                        rng=rng_int64,
+                    )
+
+            # Run fresh CLI training (uses encode_array / uint8).
+            with redirect_stdout(io.StringIO()):
+                train(
+                    argparse.Namespace(
+                        data=train_path,
+                        output=cli_ckpt,
+                        validation_data=None,
+                        eval_every=None,
+                        resume=None,
+                        checkpoint_every=None,
+                        steps=10,
+                        batch_size=3,
+                        context=8,
+                        dim=8,
+                        heads=2,
+                        layers=1,
+                        hidden=16,
+                        lr=0.003,
+                        seed=13,
+                        log_every=10,
+                    )
+                )
+            cli_full = load_training_checkpoint(cli_ckpt)
+            for (_, p_ref), (_, p_cli) in zip(
+                model_int64.named_parameters(), cli_full.model.named_parameters(), strict=True
+            ):
+                np.testing.assert_array_equal(p_ref.value, p_cli.value)
+
+            # Resume the pre-change checkpoint using CLI (encode_array / uint8).
+            with redirect_stdout(io.StringIO()):
+                train(
+                    argparse.Namespace(
+                        data=train_path,
+                        output=prechange_ckpt,
+                        validation_data=None,
+                        eval_every=None,
+                        resume=prechange_ckpt,
+                        checkpoint_every=None,
+                        steps=10,
+                        batch_size=None,
+                        context=None,
+                        dim=None,
+                        heads=None,
+                        layers=None,
+                        hidden=None,
+                        lr=None,
+                        seed=None,
+                        log_every=10,
+                    )
+                )
+            resumed = load_training_checkpoint(prechange_ckpt)
+            self.assertEqual(resumed.completed_steps, 10)
+            self.assertEqual(resumed.rng.bit_generator.state, rng_int64.bit_generator.state)
+            for (_, p_ref), (_, p_res) in zip(
+                model_int64.named_parameters(), resumed.model.named_parameters(), strict=True
+            ):
+                np.testing.assert_array_equal(p_ref.value, p_res.value)
 
 
 if __name__ == "__main__":
