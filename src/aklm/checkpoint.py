@@ -1,39 +1,203 @@
-"""Versioned, non-pickle model weight checkpoints."""
+"""Versioned, non-pickle model and training checkpoints."""
 
 import json
-from dataclasses import asdict
+import os
+import tempfile
+from collections.abc import Mapping
+from dataclasses import asdict, dataclass
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 
 from aklm.config import ModelConfig
 from aklm.model.gpt import GPT
+from aklm.nn.core import Array, Parameter
+from aklm.training.optimizer import AdamW
 
 SCHEMA_VERSION = 1
+TRAINING_SCHEMA_VERSION = 2
+
+
+@dataclass(frozen=True, slots=True)
+class TrainingCheckpoint:
+    model: GPT
+    optimizer: AdamW
+    completed_steps: int
+    batch_size: int
+    data_sha256: str
+    rng: np.random.Generator
+
+
+def _atomic_save_npz(path: Path, **arrays: Any) -> None:
+    """Write a compressed NumPy archive atomically into path's directory."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            dir=path.parent, prefix=f".{path.name}.", suffix=".tmp", delete=False
+        ) as stream:
+            tmp_path = Path(stream.name)
+            np.savez_compressed(stream, **arrays)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(tmp_path, path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None and tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+
+
+def _expected_archive_keys(parameters: Mapping[str, Parameter], version: int) -> set[str]:
+    keys = {"metadata", *parameters}
+    if version == TRAINING_SCHEMA_VERSION:
+        keys.update(f"opt.m.{name}" for name in parameters)
+        keys.update(f"opt.v.{name}" for name in parameters)
+    return keys
+
+
+def _load_model_from_archive(
+    archive: Any, metadata: Mapping[str, Any], version: int
+) -> tuple[GPT, dict[str, Parameter]]:
+    model = GPT(ModelConfig(**metadata["config"]))
+    parameters = dict(model.named_parameters())
+    expected_keys = _expected_archive_keys(parameters, version)
+    if set(archive.files) != expected_keys:
+        raise ValueError("Checkpoint parameters do not match the architecture.")
+    for name, parameter in parameters.items():
+        value = archive[name]
+        if value.shape != parameter.value.shape or value.dtype != parameter.value.dtype:
+            raise ValueError(f"Invalid checkpoint parameter: {name}")
+        if not np.isfinite(value).all():
+            raise ValueError(f"Non-finite checkpoint parameter: {name}")
+        parameter.value[...] = value
+    return model, parameters
+
+
+def _restore_rng(rng_state: Any) -> np.random.Generator:
+    if not isinstance(rng_state, dict):
+        raise ValueError("Invalid checkpoint RNG state.")
+    bit_generator = rng_state.get("bit_generator")
+    if not isinstance(bit_generator, str):
+        raise ValueError("Invalid checkpoint RNG bit generator.")
+    rng = np.random.default_rng()
+    if rng.bit_generator.state.get("bit_generator") != bit_generator:
+        raise ValueError(f"Unsupported checkpoint RNG bit generator: {bit_generator}")
+    try:
+        rng.bit_generator.state = rng_state
+    except (TypeError, ValueError, KeyError, OverflowError) as error:
+        raise ValueError(f"Invalid checkpoint RNG state: {error}") from error
+    return rng
+
+
+def _read_metadata(archive: Any) -> dict[str, Any]:
+    if "metadata" not in archive.files:
+        raise ValueError("Checkpoint is missing metadata.")
+    try:
+        metadata = json.loads(archive["metadata"].item())
+    except (ValueError, TypeError) as error:
+        raise ValueError("Checkpoint metadata is not valid JSON.") from error
+    if not isinstance(metadata, dict) or "version" not in metadata or "config" not in metadata:
+        raise ValueError("Checkpoint metadata is missing required fields.")
+    return metadata
 
 
 def save_model(model: GPT, path: Path) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
+    """Save a v1 model-weights-only checkpoint."""
     metadata = json.dumps({"version": SCHEMA_VERSION, "config": asdict(model.config)})
     arrays = {name: parameter.value for name, parameter in model.named_parameters()}
-    with path.open("wb") as stream:
-        np.savez_compressed(stream, metadata=np.array(metadata), **arrays)
+    _atomic_save_npz(path, metadata=np.array(metadata), **arrays)
 
 
 def load_model(path: Path) -> GPT:
+    """Load model weights from either a v1 model checkpoint or a v2 training checkpoint."""
     with np.load(path, allow_pickle=False) as archive:
-        metadata = json.loads(archive["metadata"].item())
-        if metadata["version"] != SCHEMA_VERSION:
+        metadata = _read_metadata(archive)
+        version = metadata["version"]
+        if version not in {SCHEMA_VERSION, TRAINING_SCHEMA_VERSION}:
             raise ValueError("Unsupported checkpoint schema.")
-        model = GPT(ModelConfig(**metadata["config"]))
-        parameters = dict(model.named_parameters())
-        if set(archive.files) != {"metadata", *parameters}:
-            raise ValueError("Checkpoint parameters do not match the architecture.")
-        for name, parameter in parameters.items():
-            value = archive[name]
-            if value.shape != parameter.value.shape or value.dtype != parameter.value.dtype:
-                raise ValueError(f"Invalid checkpoint parameter: {name}")
-            if not np.isfinite(value).all():
-                raise ValueError(f"Non-finite checkpoint parameter: {name}")
-            parameter.value[...] = value
+        model, _ = _load_model_from_archive(archive, metadata, version)
         return model
+
+
+def save_training_checkpoint(
+    model: GPT,
+    optimizer: AdamW,
+    path: Path,
+    *,
+    completed_steps: int,
+    batch_size: int,
+    data_sha256: str,
+    rng: np.random.Generator,
+) -> None:
+    """Save a v2 self-contained training checkpoint atomically."""
+    if type(completed_steps) is not int or completed_steps < 0:
+        raise ValueError("completed_steps must be a non-negative integer.")
+    if type(batch_size) is not int or batch_size <= 0:
+        raise ValueError("batch_size must be a positive integer.")
+    if optimizer.steps != completed_steps:
+        raise ValueError("Optimizer step count must match completed_steps.")
+    opt_metadata, first, second = optimizer.state_dict()
+    metadata = json.dumps(
+        {
+            "version": TRAINING_SCHEMA_VERSION,
+            "config": asdict(model.config),
+            "training": {
+                "completed_steps": completed_steps,
+                "batch_size": batch_size,
+                "data_sha256": data_sha256,
+                "optimizer": opt_metadata,
+                "rng_state": rng.bit_generator.state,
+            },
+        }
+    )
+    arrays: dict[str, Array] = {}
+    for (name, parameter), m_buf, v_buf in zip(
+        model.named_parameters(), first, second, strict=True
+    ):
+        arrays[name] = parameter.value
+        arrays[f"opt.m.{name}"] = m_buf
+        arrays[f"opt.v.{name}"] = v_buf
+    _atomic_save_npz(path, metadata=np.array(metadata), **arrays)
+
+
+def load_training_checkpoint(path: Path) -> TrainingCheckpoint:
+    """Load and validate a v2 training checkpoint for exact resume."""
+    with np.load(path, allow_pickle=False) as archive:
+        metadata = _read_metadata(archive)
+        version = metadata["version"]
+        if version == SCHEMA_VERSION:
+            raise ValueError("Checkpoint does not contain training state and cannot be resumed.")
+        if version != TRAINING_SCHEMA_VERSION:
+            raise ValueError("Unsupported checkpoint schema.")
+        model, parameters = _load_model_from_archive(archive, metadata, version)
+        training = metadata.get("training")
+        if not isinstance(training, dict):
+            raise ValueError("Checkpoint is missing training metadata.")
+        completed_steps = training.get("completed_steps")
+        if type(completed_steps) is not int or completed_steps < 0:
+            raise ValueError("Invalid completed_steps in checkpoint.")
+        batch_size = training.get("batch_size")
+        if type(batch_size) is not int or batch_size <= 0:
+            raise ValueError("Invalid batch_size in checkpoint.")
+        data_sha256 = training.get("data_sha256")
+        if not isinstance(data_sha256, str) or len(data_sha256) != 64:
+            raise ValueError("Invalid training data checksum in checkpoint.")
+        opt_metadata = training.get("optimizer")
+        if not isinstance(opt_metadata, dict):
+            raise ValueError("Checkpoint is missing optimizer metadata.")
+        if opt_metadata.get("steps") != completed_steps:
+            raise ValueError("Checkpoint optimizer step count does not match completed_steps.")
+        rng = _restore_rng(training.get("rng_state"))
+        optimizer = AdamW(model.named_parameters())
+        first = [archive[f"opt.m.{name}"] for name in parameters]
+        second = [archive[f"opt.v.{name}"] for name in parameters]
+        optimizer.load_state_dict(opt_metadata, first, second)
+        return TrainingCheckpoint(
+            model=model,
+            optimizer=optimizer,
+            completed_steps=completed_steps,
+            batch_size=batch_size,
+            data_sha256=data_sha256,
+            rng=rng,
+        )

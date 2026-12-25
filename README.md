@@ -40,6 +40,16 @@ between; the interval defaults to `--log-every`. `loss` measures the training ba
 before the optimizer update, and `val_loss` measures the mean loss per predicted byte
 across the validation file after the update.
 
+`aklm train` saves a single version-2 checkpoint archive containing model weights,
+AdamW state, completed step count, batch size, training file SHA-256 checksum, and RNG
+state. `aklm generate` reads both version-1 (weights-only) and version-2 checkpoints.
+Pass `--checkpoint-every N` to save atomically every `N` total steps (and always at
+the final step, without duplicating the write when the final step matches `N`). Pass
+`--resume PATH` with `--steps TOTAL` to continue training to a higher total step count;
+training data must match the checkpoint checksum, batch size/architecture/optimizer
+settings/RNG state are restored from the checkpoint, conflicting explicit overrides and
+`--seed` are rejected, and logging/validation flags remain configurable.
+
 If NumPy is already installed, no package installation is necessary to run from source
 on Linux/macOS: prefix the above Python commands with `PYTHONPATH=src` and use
 `python -m aklm` instead of `aklm`.

@@ -2,14 +2,23 @@
 
 import argparse
 import io
+import json
+import subprocess
+import sys
 import tempfile
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 
-from aklm.checkpoint import load_model, save_model
+from aklm.checkpoint import (
+    load_model,
+    load_training_checkpoint,
+    save_model,
+    save_training_checkpoint,
+)
 from aklm.cli import train
 from aklm.config import ModelConfig
 from aklm.generation import generate
@@ -260,6 +269,458 @@ class TrainingTests(unittest.TestCase):
                         log_every=1,
                     )
                 )
+
+    def test_resume_matches_uninterrupted_run_with_non_default_batch_size(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            train_path = root / "train.txt"
+            full_path = root / "full.npz"
+            resumed_path = root / "resumed.npz"
+            train_path.write_text("abcdefghijklmnopqrstuvwxyz0123456789" * 3, encoding="utf-8")
+
+            model_args = {
+                "context": 8,
+                "dim": 8,
+                "heads": 2,
+                "layers": 1,
+                "hidden": 16,
+                "lr": 0.004,
+            }
+            with redirect_stdout(io.StringIO()):
+                train(
+                    argparse.Namespace(
+                        data=train_path,
+                        output=full_path,
+                        validation_data=None,
+                        eval_every=None,
+                        resume=None,
+                        checkpoint_every=None,
+                        steps=100,
+                        batch_size=6,
+                        seed=11,
+                        log_every=50,
+                        **model_args,
+                    )
+                )
+                train(
+                    argparse.Namespace(
+                        data=train_path,
+                        output=resumed_path,
+                        validation_data=None,
+                        eval_every=None,
+                        resume=None,
+                        checkpoint_every=None,
+                        steps=40,
+                        batch_size=6,
+                        seed=11,
+                        log_every=20,
+                        **model_args,
+                    )
+                )
+                # Omit batch_size, architecture, lr, and seed on resume.
+                train(
+                    argparse.Namespace(
+                        data=train_path,
+                        output=resumed_path,
+                        validation_data=None,
+                        eval_every=None,
+                        resume=resumed_path,
+                        checkpoint_every=None,
+                        steps=100,
+                        batch_size=None,
+                        context=None,
+                        dim=None,
+                        heads=None,
+                        layers=None,
+                        hidden=None,
+                        lr=None,
+                        seed=None,
+                        log_every=25,
+                    )
+                )
+
+            full_ckpt = load_training_checkpoint(full_path)
+            resumed_ckpt = load_training_checkpoint(resumed_path)
+            self.assertEqual(full_ckpt.completed_steps, 100)
+            self.assertEqual(resumed_ckpt.completed_steps, 100)
+            self.assertEqual(full_ckpt.batch_size, 6)
+            self.assertEqual(resumed_ckpt.batch_size, 6)
+            self.assertEqual(full_ckpt.optimizer.steps, 100)
+            self.assertEqual(resumed_ckpt.optimizer.steps, 100)
+            self.assertEqual(
+                full_ckpt.rng.bit_generator.state, resumed_ckpt.rng.bit_generator.state
+            )
+            for (n1, p1), (n2, p2) in zip(
+                full_ckpt.model.named_parameters(),
+                resumed_ckpt.model.named_parameters(),
+                strict=True,
+            ):
+                self.assertEqual(n1, n2)
+                np.testing.assert_array_equal(p1.value, p2.value)
+            for m1, m2 in zip(
+                full_ckpt.optimizer._first, resumed_ckpt.optimizer._first, strict=True
+            ):
+                np.testing.assert_array_equal(m1, m2)
+            for v1, v2 in zip(
+                full_ckpt.optimizer._second, resumed_ckpt.optimizer._second, strict=True
+            ):
+                np.testing.assert_array_equal(v1, v2)
+
+    def test_v1_and_v2_checkpoint_compatibility(self) -> None:
+        model = tiny_model()
+        tokens = np.array([[0, 1, 2]])
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            v1_path = root / "v1.npz"
+            v2_path = root / "v2.npz"
+            save_model(model, v1_path)
+            optimizer = AdamW(model.named_parameters(), learning_rate=0.01)
+            rng = np.random.default_rng(3)
+            save_training_checkpoint(
+                model,
+                optimizer,
+                v2_path,
+                completed_steps=0,
+                batch_size=2,
+                data_sha256="a" * 64,
+                rng=rng,
+            )
+
+            restored_v1 = load_model(v1_path)
+            restored_v2 = load_model(v2_path)
+            np.testing.assert_array_equal(model.forward(tokens), restored_v1.forward(tokens))
+            np.testing.assert_array_equal(model.forward(tokens), restored_v2.forward(tokens))
+            with self.assertRaisesRegex(ValueError, "training state"):
+                load_training_checkpoint(v1_path)
+
+    def test_resume_rejects_changed_data_bad_steps_and_conflicting_overrides(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            train_path = root / "train.txt"
+            ckpt_path = root / "ckpt.npz"
+            train_path.write_text("abcdefghijklmnopqrstuvwxyz" * 2, encoding="utf-8")
+
+            with redirect_stdout(io.StringIO()):
+                train(
+                    argparse.Namespace(
+                        data=train_path,
+                        output=ckpt_path,
+                        validation_data=None,
+                        eval_every=None,
+                        resume=None,
+                        checkpoint_every=None,
+                        steps=5,
+                        batch_size=3,
+                        context=8,
+                        dim=8,
+                        heads=2,
+                        layers=1,
+                        hidden=16,
+                        lr=0.003,
+                        seed=0,
+                        log_every=5,
+                    )
+                )
+
+            def resume_args(**overrides: object) -> argparse.Namespace:
+                base: dict[str, object] = {
+                    "data": train_path,
+                    "output": ckpt_path,
+                    "validation_data": None,
+                    "eval_every": None,
+                    "resume": ckpt_path,
+                    "checkpoint_every": None,
+                    "steps": 8,
+                    "batch_size": None,
+                    "context": None,
+                    "dim": None,
+                    "heads": None,
+                    "layers": None,
+                    "hidden": None,
+                    "lr": None,
+                    "seed": None,
+                    "log_every": 5,
+                }
+                base.update(overrides)
+                return argparse.Namespace(**base)
+
+            with self.assertRaisesRegex(ValueError, "batch-size"):
+                train(resume_args(batch_size=4))
+            with self.assertRaisesRegex(ValueError, "seed"):
+                train(resume_args(seed=0))
+            with self.assertRaisesRegex(ValueError, "Target steps"):
+                train(resume_args(steps=5))
+
+            train_path.write_text("abcdefghijklmnopqrstuvwxyz" * 2 + "!", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "changed"):
+                train(resume_args())
+
+    def test_checkpoint_rejects_malformed_rng_and_corrupt_optimizer_buffers(self) -> None:
+        model = tiny_model()
+        optimizer = AdamW(model.named_parameters())
+        rng = np.random.default_rng(1)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            good_path = root / "good.npz"
+            bad_rng_path = root / "bad_rng.npz"
+            bad_opt_path = root / "bad_opt.npz"
+            save_training_checkpoint(
+                model,
+                optimizer,
+                good_path,
+                completed_steps=0,
+                batch_size=2,
+                data_sha256="b" * 64,
+                rng=rng,
+            )
+
+            with np.load(good_path, allow_pickle=False) as archive:
+                arrays = {k: archive[k] for k in archive.files}
+            meta = json.loads(arrays["metadata"].item())
+            meta["training"]["rng_state"] = {"bit_generator": "PCG64", "state": "invalid"}
+            bad_rng_arrays = dict(arrays, metadata=np.array(json.dumps(meta)))
+            np.savez_compressed(bad_rng_path, **bad_rng_arrays)
+            with self.assertRaisesRegex(ValueError, "RNG"):
+                load_training_checkpoint(bad_rng_path)
+
+            first_opt_key = next(k for k in arrays if k.startswith("opt.m."))
+            bad_opt_arrays = dict(arrays)
+            corrupt = arrays[first_opt_key].copy()
+            corrupt.flat[0] = np.nan
+            bad_opt_arrays[first_opt_key] = corrupt
+            np.savez_compressed(bad_opt_path, **bad_opt_arrays)
+            with self.assertRaisesRegex(ValueError, "Non-finite optimizer"):
+                load_training_checkpoint(bad_opt_path)
+
+    def test_negative_second_moment_rejected_without_modifying_checkpoint(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            train_path = root / "train.txt"
+            ckpt_path = root / "ckpt.npz"
+            train_path.write_text("abcdefghijklmnopqrstuvwxyz" * 2, encoding="utf-8")
+
+            with redirect_stdout(io.StringIO()):
+                train(
+                    argparse.Namespace(
+                        data=train_path,
+                        output=ckpt_path,
+                        validation_data=None,
+                        eval_every=None,
+                        resume=None,
+                        checkpoint_every=None,
+                        steps=2,
+                        batch_size=2,
+                        context=8,
+                        dim=8,
+                        heads=2,
+                        layers=1,
+                        hidden=16,
+                        lr=0.003,
+                        seed=0,
+                        log_every=2,
+                    )
+                )
+
+            with np.load(ckpt_path, allow_pickle=False) as archive:
+                arrays = {k: archive[k] for k in archive.files}
+            first_v_key = next(k for k in arrays if k.startswith("opt.v."))
+            bad_v = arrays[first_v_key].copy()
+            bad_v.flat[0] = -1.0
+            arrays[first_v_key] = bad_v
+            np.savez_compressed(ckpt_path, **arrays)
+            before_bytes = ckpt_path.read_bytes()
+
+            with self.assertRaisesRegex(ValueError, "Negative optimizer v buffer"):
+                train(
+                    argparse.Namespace(
+                        data=train_path,
+                        output=ckpt_path,
+                        validation_data=None,
+                        eval_every=None,
+                        resume=ckpt_path,
+                        checkpoint_every=None,
+                        steps=4,
+                        batch_size=None,
+                        context=None,
+                        dim=None,
+                        heads=None,
+                        layers=None,
+                        hidden=None,
+                        lr=None,
+                        seed=None,
+                        log_every=2,
+                    )
+                )
+
+            self.assertEqual(ckpt_path.read_bytes(), before_bytes)
+
+    def test_out_of_range_rng_state_exits_with_code_2(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            train_path = root / "train.txt"
+            ckpt_path = root / "ckpt.npz"
+            train_path.write_text("abcdefghijklmnopqrstuvwxyz" * 2, encoding="utf-8")
+
+            with redirect_stdout(io.StringIO()):
+                train(
+                    argparse.Namespace(
+                        data=train_path,
+                        output=ckpt_path,
+                        validation_data=None,
+                        eval_every=None,
+                        resume=None,
+                        checkpoint_every=None,
+                        steps=2,
+                        batch_size=2,
+                        context=8,
+                        dim=8,
+                        heads=2,
+                        layers=1,
+                        hidden=16,
+                        lr=0.003,
+                        seed=0,
+                        log_every=2,
+                    )
+                )
+
+            with np.load(ckpt_path, allow_pickle=False) as archive:
+                arrays = {k: archive[k] for k in archive.files}
+            meta = json.loads(arrays["metadata"].item())
+            meta["training"]["rng_state"]["state"]["state"] = -1
+            arrays["metadata"] = np.array(json.dumps(meta))
+            np.savez_compressed(ckpt_path, **arrays)
+
+            with self.assertRaisesRegex(ValueError, "Invalid checkpoint RNG state"):
+                load_training_checkpoint(ckpt_path)
+
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "aklm",
+                    "train",
+                    "--data",
+                    str(train_path),
+                    "--resume",
+                    str(ckpt_path),
+                    "--output",
+                    str(ckpt_path),
+                    "--steps",
+                    "4",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 2)
+            self.assertIn("error: Invalid checkpoint RNG state:", proc.stderr)
+            self.assertNotIn("Traceback", proc.stderr)
+
+    def test_interrupted_periodic_save_keeps_last_valid_checkpoint_and_resumes(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            train_path = root / "train.txt"
+            ckpt_path = root / "run.npz"
+            full_path = root / "full.npz"
+            train_path.write_text("abcdefghijklmnopqrstuvwxyz0123456789" * 2, encoding="utf-8")
+
+            base = {
+                "data": train_path,
+                "validation_data": None,
+                "eval_every": None,
+                "context": 8,
+                "dim": 8,
+                "heads": 2,
+                "layers": 1,
+                "hidden": 16,
+                "lr": 0.003,
+                "log_every": 3,
+            }
+            with redirect_stdout(io.StringIO()):
+                train(
+                    argparse.Namespace(
+                        output=full_path,
+                        resume=None,
+                        checkpoint_every=None,
+                        steps=6,
+                        batch_size=3,
+                        seed=5,
+                        **base,
+                    )
+                )
+
+            real_savez = np.savez_compressed
+            calls = 0
+
+            def fail_on_second_save(file: object, *args: object, **kwargs: object) -> object:
+                nonlocal calls
+                calls += 1
+                if calls == 2:
+                    file.write(b"partial-checkpoint-data")  # type: ignore[union-attr]
+                    file.flush()  # type: ignore[union-attr]
+                    raise OSError("Simulated write interruption")
+                return real_savez(file, *args, **kwargs)
+
+            with (
+                patch("aklm.checkpoint.np.savez_compressed", side_effect=fail_on_second_save),
+                redirect_stdout(io.StringIO()),
+                self.assertRaisesRegex(OSError, "Simulated write interruption"),
+            ):
+                train(
+                    argparse.Namespace(
+                        output=ckpt_path,
+                        resume=None,
+                        checkpoint_every=3,
+                        steps=6,
+                        batch_size=3,
+                        seed=5,
+                        **base,
+                    )
+                )
+
+            self.assertEqual(list(root.glob("*.tmp")), [])
+            saved = load_training_checkpoint(ckpt_path)
+            self.assertEqual(saved.completed_steps, 3)
+
+            with redirect_stdout(io.StringIO()):
+                train(
+                    argparse.Namespace(
+                        data=train_path,
+                        output=ckpt_path,
+                        validation_data=None,
+                        eval_every=None,
+                        resume=ckpt_path,
+                        checkpoint_every=3,
+                        steps=6,
+                        batch_size=None,
+                        context=None,
+                        dim=None,
+                        heads=None,
+                        layers=None,
+                        hidden=None,
+                        lr=None,
+                        seed=None,
+                        log_every=3,
+                    )
+                )
+
+            full_ckpt = load_training_checkpoint(full_path)
+            resumed_ckpt = load_training_checkpoint(ckpt_path)
+            self.assertEqual(resumed_ckpt.completed_steps, 6)
+            for (_, p1), (_, p2) in zip(
+                full_ckpt.model.named_parameters(),
+                resumed_ckpt.model.named_parameters(),
+                strict=True,
+            ):
+                np.testing.assert_array_equal(p1.value, p2.value)
+            for m1, m2 in zip(
+                full_ckpt.optimizer._first, resumed_ckpt.optimizer._first, strict=True
+            ):
+                np.testing.assert_array_equal(m1, m2)
+            for v1, v2 in zip(
+                full_ckpt.optimizer._second, resumed_ckpt.optimizer._second, strict=True
+            ):
+                np.testing.assert_array_equal(v1, v2)
 
 
 if __name__ == "__main__":
