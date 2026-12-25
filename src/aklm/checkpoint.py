@@ -4,7 +4,7 @@ import json
 import os
 import tempfile
 from collections.abc import Mapping
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -13,6 +13,8 @@ import numpy as np
 from aklm.config import ModelConfig
 from aklm.model.gpt import GPT
 from aklm.nn.core import Array, Parameter
+from aklm.tokenization.bpe import BPETokenizer, Tokenizer
+from aklm.tokenization.byte import ByteTokenizer
 from aklm.training.optimizer import AdamW
 
 SCHEMA_VERSION = 1
@@ -45,6 +47,45 @@ class TrainingCheckpoint:
     rng: np.random.Generator
     best: BestValidation | None = None
     fork: ForkMetadata | None = None
+    tokenizer: Tokenizer = field(default_factory=ByteTokenizer)
+
+
+def _resolve_tokenizer_for_save(model: GPT, tokenizer: Tokenizer | None) -> Tokenizer | None:
+    if tokenizer is None:
+        if model.config.vocab_size > ByteTokenizer.vocab_size:
+            raise ValueError("A tokenizer is required to save a model with non-byte vocabulary.")
+        return ByteTokenizer() if model.config.vocab_size == ByteTokenizer.vocab_size else None
+    if tokenizer.vocab_size != model.config.vocab_size:
+        raise ValueError(
+            f"Tokenizer vocab_size ({tokenizer.vocab_size}) does not match "
+            f"model vocab_size ({model.config.vocab_size})."
+        )
+    return tokenizer
+
+
+def _load_tokenizer_from_metadata(metadata: Mapping[str, Any], config: ModelConfig) -> Tokenizer:
+    raw_tokenizer = metadata.get("tokenizer")
+    if raw_tokenizer is None:
+        if config.vocab_size > ByteTokenizer.vocab_size:
+            raise ValueError("Checkpoint is missing required tokenizer metadata.")
+        return ByteTokenizer()
+    if not isinstance(raw_tokenizer, dict):
+        raise ValueError("Invalid tokenizer metadata in checkpoint.")
+    tok_type = raw_tokenizer.get("type")
+    if tok_type == "byte":
+        if raw_tokenizer.get("vocab_size") != ByteTokenizer.vocab_size:
+            raise ValueError("Byte tokenizer vocab_size must be 256.")
+        tokenizer: Tokenizer = ByteTokenizer()
+    elif tok_type == "bpe":
+        tokenizer = BPETokenizer.from_dict(raw_tokenizer)
+    else:
+        raise ValueError(f"Unsupported tokenizer type in checkpoint: {tok_type}")
+    if tokenizer.vocab_size != config.vocab_size:
+        raise ValueError(
+            f"Checkpoint tokenizer vocab_size ({tokenizer.vocab_size}) does not match "
+            f"model vocab_size ({config.vocab_size})."
+        )
+    return tokenizer
 
 
 def _is_sha256_hex(value: Any) -> bool:
@@ -201,22 +242,33 @@ def _read_metadata(archive: Any) -> dict[str, Any]:
     return metadata
 
 
-def save_model(model: GPT, path: Path) -> None:
-    """Save a v1 model-weights-only checkpoint."""
-    metadata = json.dumps({"version": SCHEMA_VERSION, "config": asdict(model.config)})
+def save_model(model: GPT, path: Path, *, tokenizer: Tokenizer | None = None) -> None:
+    """Save a v1 model-weights-only checkpoint, embedding BPE tokenizer metadata when used."""
+    resolved_tokenizer = _resolve_tokenizer_for_save(model, tokenizer)
+    payload: dict[str, Any] = {"version": SCHEMA_VERSION, "config": asdict(model.config)}
+    if isinstance(resolved_tokenizer, BPETokenizer):
+        payload["tokenizer"] = resolved_tokenizer.to_dict()
+    metadata = json.dumps(payload)
     arrays = {name: parameter.value for name, parameter in model.named_parameters()}
     _atomic_save_npz(path, metadata=np.array(metadata), **arrays)
 
 
-def load_model(path: Path) -> GPT:
-    """Load model weights from either a v1 model checkpoint or a v2 training checkpoint."""
+def load_model_with_tokenizer(path: Path) -> tuple[GPT, Tokenizer]:
+    """Load model weights and tokenizer from either a v1 or v2 checkpoint."""
     with np.load(path, allow_pickle=False) as archive:
         metadata = _read_metadata(archive)
         version = metadata["version"]
         if version not in {SCHEMA_VERSION, TRAINING_SCHEMA_VERSION}:
             raise ValueError("Unsupported checkpoint schema.")
         model, _ = _load_model_from_archive(archive, metadata, version)
-        return model
+        tokenizer = _load_tokenizer_from_metadata(metadata, model.config)
+        return model, tokenizer
+
+
+def load_model(path: Path) -> GPT:
+    """Load model weights from either a v1 model checkpoint or a v2 training checkpoint."""
+    model, _ = load_model_with_tokenizer(path)
+    return model
 
 
 def save_training_checkpoint(
@@ -230,6 +282,7 @@ def save_training_checkpoint(
     rng: np.random.Generator,
     best: BestValidation | None = None,
     fork: ForkMetadata | None = None,
+    tokenizer: Tokenizer | None = None,
 ) -> None:
     """Save a v2 self-contained training checkpoint atomically."""
     if type(completed_steps) is not int or completed_steps < 0:
@@ -238,6 +291,7 @@ def save_training_checkpoint(
         raise ValueError("batch_size must be a positive integer.")
     if optimizer.steps != completed_steps:
         raise ValueError("Optimizer step count must match completed_steps.")
+    resolved_tokenizer = _resolve_tokenizer_for_save(model, tokenizer)
     training_metadata: dict[str, Any] = {
         "completed_steps": completed_steps,
         "batch_size": batch_size,
@@ -257,13 +311,14 @@ def save_training_checkpoint(
         training_metadata["fork"] = asdict(validated_fork)
     opt_metadata, first, second = optimizer.state_dict()
     training_metadata["optimizer"] = opt_metadata
-    metadata = json.dumps(
-        {
-            "version": TRAINING_SCHEMA_VERSION,
-            "config": asdict(model.config),
-            "training": training_metadata,
-        }
-    )
+    payload: dict[str, Any] = {
+        "version": TRAINING_SCHEMA_VERSION,
+        "config": asdict(model.config),
+        "training": training_metadata,
+    }
+    if isinstance(resolved_tokenizer, BPETokenizer):
+        payload["tokenizer"] = resolved_tokenizer.to_dict()
+    metadata = json.dumps(payload)
     arrays: dict[str, Array] = {}
     for (name, parameter), m_buf, v_buf in zip(
         model.named_parameters(), first, second, strict=True
@@ -284,6 +339,7 @@ def load_training_checkpoint(path: Path) -> TrainingCheckpoint:
         if version != TRAINING_SCHEMA_VERSION:
             raise ValueError("Unsupported checkpoint schema.")
         model, parameters = _load_model_from_archive(archive, metadata, version)
+        tokenizer = _load_tokenizer_from_metadata(metadata, model.config)
         training = metadata.get("training")
         if not isinstance(training, dict):
             raise ValueError("Checkpoint is missing training metadata.")
@@ -355,4 +411,5 @@ def load_training_checkpoint(path: Path) -> TrainingCheckpoint:
             rng=rng,
             best=best,
             fork=fork,
+            tokenizer=tokenizer,
         )

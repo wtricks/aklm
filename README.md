@@ -75,6 +75,23 @@ aklm train --data artifacts/holmes/train.txt \
   --save-best artifacts/holmes-branch-lr1e-3/best.npz
 ```
 
+To train an optional BPE tokenizer (keeping the byte tokenizer as default) and embed it
+automatically in checkpoints for self-contained generation, resume, and fork:
+
+```sh
+aklm train-tokenizer \
+  --data artifacts/holmes/train.txt \
+  --vocab-size 512 \
+  --output artifacts/holmes-bpe-512/tokenizer.json
+
+aklm train --data artifacts/holmes/train.txt \
+  --validation-data artifacts/holmes/validation.txt \
+  --tokenizer artifacts/holmes-bpe-512/tokenizer.json \
+  --steps 20000 --eval-every 250 --checkpoint-every 500 \
+  --output artifacts/holmes-bpe-512/latest.npz \
+  --save-best artifacts/holmes-bpe-512/best.npz
+```
+
 If NumPy is already installed, no package installation is necessary to run from source
 on Linux/macOS: prefix the above Python commands with `PYTHONPATH=src` and use
 `python -m aklm` instead of `aklm`.

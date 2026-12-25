@@ -1,8 +1,9 @@
-"""Command-line entry points for training and generation."""
+"""Command-line entry points for training, tokenization, and generation."""
 
 import argparse
 import hashlib
 import io
+import math
 from pathlib import Path
 from typing import Any
 
@@ -13,16 +14,17 @@ from aklm.checkpoint import (
     ForkMetadata,
     TrainingCheckpoint,
     copy_file_atomically,
-    load_model,
+    load_model_with_tokenizer,
     load_training_checkpoint,
     save_training_checkpoint,
 )
 from aklm.config import ModelConfig
 from aklm.generation import generate
 from aklm.model.gpt import GPT
+from aklm.tokenization.bpe import BPETokenizer, Tokenizer, tokenizer_sha256
 from aklm.tokenization.byte import ByteTokenizer
 from aklm.training.data import TokenDataset
-from aklm.training.evaluation import evaluate_loss
+from aklm.training.evaluation import evaluate_loss, evaluate_metrics
 from aklm.training.optimizer import AdamW
 from aklm.training.trainer import Trainer
 
@@ -69,6 +71,13 @@ def _load_and_validate_source(
     checkpoint = load_training_checkpoint(source_path)
     if checkpoint.data_sha256 != data_sha256:
         raise ValueError("Training data file has changed since the checkpoint was saved.")
+    explicit_tokenizer: Path | None = getattr(args, "tokenizer", None)
+    if explicit_tokenizer is not None:
+        loaded_tok = BPETokenizer.load(explicit_tokenizer)
+        if tokenizer_sha256(loaded_tok) != tokenizer_sha256(checkpoint.tokenizer):
+            raise ValueError(
+                f"--tokenizer ({explicit_tokenizer}) does not match checkpoint tokenizer."
+            )
     config = checkpoint.model.config
     _check_resume_override("batch-size", args.batch_size, checkpoint.batch_size)
     _check_resume_override("context", args.context, config.context_length)
@@ -123,6 +132,8 @@ def _validate_existing_best(
             mismatches.append("batch size")
         if existing_best.fork != checkpoint.fork:
             mismatches.append("fork metadata")
+        if tokenizer_sha256(existing_best.tokenizer) != tokenizer_sha256(checkpoint.tokenizer):
+            mismatches.append("tokenizer checksum")
         if _optimizer_settings(existing_best.optimizer) != _optimizer_settings(
             checkpoint.optimizer
         ):
@@ -157,6 +168,8 @@ def _validate_existing_best(
         mismatches.append("batch size")
     if existing_best.fork != checkpoint.fork:
         mismatches.append("fork metadata")
+    if tokenizer_sha256(existing_best.tokenizer) != tokenizer_sha256(checkpoint.tokenizer):
+        mismatches.append("tokenizer checksum")
     if _optimizer_settings(existing_best.optimizer) != _optimizer_settings(checkpoint.optimizer):
         mismatches.append("optimizer settings")
     if mismatches:
@@ -166,6 +179,19 @@ def _validate_existing_best(
             + "."
         )
     return recorded, False
+
+
+def train_tokenizer(args: argparse.Namespace) -> None:
+    if args.vocab_size < 256:
+        raise ValueError("vocab-size must be at least 256.")
+    _check_no_path_alias("output", args.output, "data", args.data)
+    text, _ = _read_text_and_sha256(args.data)
+    tokenizer = BPETokenizer.train(text, args.vocab_size)
+    tokenizer.save(args.output)
+    print(
+        f"Saved tokenizer: {args.output} "
+        f"(vocab_size={tokenizer.vocab_size}, merges={len(tokenizer.merges)})"
+    )
 
 
 def train(args: argparse.Namespace) -> None:
@@ -184,12 +210,15 @@ def train(args: argparse.Namespace) -> None:
 
     resume_path: Path | None = getattr(args, "resume", None)
     fork_path: Path | None = getattr(args, "fork", None)
+    tokenizer_path: Path | None = getattr(args, "tokenizer", None)
     if resume_path is not None and fork_path is not None:
         raise ValueError("--fork and --resume cannot be used together.")
 
     _check_no_path_alias("output", args.output, "data", args.data)
     if args.validation_data is not None:
         _check_no_path_alias("output", args.output, "validation-data", args.validation_data)
+    if tokenizer_path is not None:
+        _check_no_path_alias("output", args.output, "tokenizer", tokenizer_path)
     if fork_path is not None:
         _check_no_path_alias("fork", fork_path, "output", args.output)
         _check_no_path_alias("fork", fork_path, "data", args.data)
@@ -202,12 +231,13 @@ def train(args: argparse.Namespace) -> None:
             _check_no_path_alias(
                 "save-best", save_best_path, "validation-data", args.validation_data
             )
+        if tokenizer_path is not None:
+            _check_no_path_alias("save-best", save_best_path, "tokenizer", tokenizer_path)
         if resume_path is not None:
             _check_no_path_alias("save-best", save_best_path, "resume", resume_path)
         if fork_path is not None:
             _check_no_path_alias("save-best", save_best_path, "fork", fork_path)
 
-    tokenizer = ByteTokenizer()
     data, data_sha256 = _read_text_and_sha256(args.data)
     validation_text: str | None = None
     validation_sha256: str | None = None
@@ -217,6 +247,7 @@ def train(args: argparse.Namespace) -> None:
     best_state: BestValidation | None = None
     fork_state: ForkMetadata | None = None
     copy_resume_to_best = False
+    tokenizer: Tokenizer
 
     if resume_path is not None:
         checkpoint = _load_and_validate_source(
@@ -228,6 +259,7 @@ def train(args: argparse.Namespace) -> None:
             )
         model = checkpoint.model
         optimizer = checkpoint.optimizer
+        tokenizer = checkpoint.tokenizer
         batch_size = checkpoint.batch_size
         context_length = model.config.context_length
         rng = checkpoint.rng
@@ -247,6 +279,7 @@ def train(args: argparse.Namespace) -> None:
         model = checkpoint.model
         optimizer = checkpoint.optimizer
         optimizer.learning_rate = new_lr
+        tokenizer = checkpoint.tokenizer
         batch_size = checkpoint.batch_size
         context_length = model.config.context_length
         rng = checkpoint.rng
@@ -261,6 +294,7 @@ def train(args: argparse.Namespace) -> None:
     else:
         if save_best_path is not None and save_best_path.exists():
             raise ValueError(f"--save-best destination already exists: {save_best_path}")
+        tokenizer = ByteTokenizer() if tokenizer_path is None else BPETokenizer.load(tokenizer_path)
         batch_size = 4 if args.batch_size is None else args.batch_size
         if batch_size <= 0:
             raise ValueError("steps, batch-size and log-every must be positive.")
@@ -272,6 +306,7 @@ def train(args: argparse.Namespace) -> None:
         lr = 0.003 if args.lr is None else args.lr
         seed = 0 if args.seed is None else args.seed
         config = ModelConfig(
+            vocab_size=tokenizer.vocab_size,
             context_length=context_length,
             embedding_dim=dim,
             num_heads=heads,
@@ -296,6 +331,7 @@ def train(args: argparse.Namespace) -> None:
     if copy_resume_to_best and resume_path is not None and save_best_path is not None:
         copy_file_atomically(resume_path, save_best_path)
 
+    byte_lengths = tokenizer.token_byte_lengths() if isinstance(tokenizer, BPETokenizer) else None
     trainer = Trainer(model, optimizer)
     print(f"Trainable parameters: {model.parameter_count():,}")
     for step in range(start_step, args.steps + 1):
@@ -308,17 +344,27 @@ def train(args: argparse.Namespace) -> None:
             and (step == start_step or step % eval_every == 0 or step == args.steps)
         )
         val_loss: float | None = None
+        val_bpb: float | None = None
         if should_eval and validation_dataset is not None:
-            val_loss = evaluate_loss(model, validation_dataset, batch_size)
-        if should_log and val_loss is not None:
+            if byte_lengths is None:
+                val_loss = evaluate_loss(model, validation_dataset, batch_size)
+                val_bpb = val_loss / math.log(2.0)
+            else:
+                metrics = evaluate_metrics(
+                    model, validation_dataset, batch_size, token_byte_lengths=byte_lengths
+                )
+                val_loss = metrics.loss
+                val_bpb = metrics.bpb
+        if should_log and val_loss is not None and val_bpb is not None:
             print(
                 f"step={step:5d} loss={result.loss:.4f} "
-                f"val_loss={val_loss:.4f} grad_norm={result.gradient_norm:.4f}"
+                f"val_loss={val_loss:.4f} val_bpb={val_bpb:.4f} "
+                f"grad_norm={result.gradient_norm:.4f}"
             )
         elif should_log:
             print(f"step={step:5d} loss={result.loss:.4f} grad_norm={result.gradient_norm:.4f}")
-        elif val_loss is not None:
-            print(f"step={step:5d} val_loss={val_loss:.4f}")
+        elif val_loss is not None and val_bpb is not None:
+            print(f"step={step:5d} val_loss={val_loss:.4f} val_bpb={val_bpb:.4f}")
         if (
             save_best_path is not None
             and val_loss is not None
@@ -340,6 +386,7 @@ def train(args: argparse.Namespace) -> None:
                 rng=rng,
                 best=best_state,
                 fork=fork_state,
+                tokenizer=tokenizer,
             )
             print(f"Saved best model: {save_best_path} (step={step}, val_loss={val_loss:.4f})")
         if step == args.steps or (checkpoint_every is not None and step % checkpoint_every == 0):
@@ -353,15 +400,15 @@ def train(args: argparse.Namespace) -> None:
                 rng=rng,
                 best=best_state if save_best_path is not None else None,
                 fork=fork_state,
+                tokenizer=tokenizer,
             )
     print(f"Saved model: {args.output}")
 
 
 def infer(args: argparse.Namespace) -> None:
-    model = load_model(args.model)
-    tokenizer = ByteTokenizer()
+    model, tokenizer = load_model_with_tokenizer(args.model)
     if model.config.vocab_size != tokenizer.vocab_size:
-        raise ValueError("This CLI requires the byte tokenizer vocabulary.")
+        raise ValueError("Checkpoint vocabulary size does not match tokenizer vocabulary.")
     tokens = generate(
         model,
         tokenizer.encode(args.prompt),
@@ -376,9 +423,24 @@ def infer(args: argparse.Namespace) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(prog="aklm")
     commands = parser.add_subparsers(dest="command", required=True)
+    tok_cmd = commands.add_parser("train-tokenizer", help="Train a BPE tokenizer on UTF-8 text")
+    tok_cmd.add_argument("--data", type=Path, required=True)
+    tok_cmd.add_argument("--vocab-size", type=int, default=512)
+    tok_cmd.add_argument("--output", type=Path, required=True)
+    tok_cmd.set_defaults(handler=train_tokenizer)
+
     training = commands.add_parser("train", help="Train a fresh model on UTF-8 text")
     training.add_argument("--data", type=Path, required=True)
     training.add_argument("--output", type=Path, default=Path("artifacts/model.npz"))
+    training.add_argument(
+        "--tokenizer",
+        type=Path,
+        default=None,
+        help=(
+            "Optional BPE tokenizer JSON file (defaults to byte tokenizer on fresh runs; "
+            "verified against embedded checkpoint tokenizer on resume/fork)."
+        ),
+    )
     training.add_argument(
         "--resume",
         type=Path,

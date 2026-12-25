@@ -18,18 +18,24 @@ from aklm.checkpoint import (
     BestValidation,
     ForkMetadata,
     load_model,
+    load_model_with_tokenizer,
     load_training_checkpoint,
     save_model,
     save_training_checkpoint,
 )
-from aklm.cli import train
+from aklm.cli import infer, train, train_tokenizer
 from aklm.config import ModelConfig
 from aklm.generation import generate
 from aklm.model.gpt import GPT
 from aklm.nn.functional import cross_entropy
+from aklm.tokenization.bpe import BPETokenizer
 from aklm.tokenization.byte import ByteTokenizer
 from aklm.training.data import TokenDataset
-from aklm.training.evaluation import evaluate_loss
+from aklm.training.evaluation import (
+    common_prefix_byte_dataset,
+    evaluate_loss,
+    evaluate_metrics,
+)
 from aklm.training.optimizer import AdamW
 from aklm.training.trainer import Trainer
 
@@ -1741,6 +1747,196 @@ class TrainingTests(unittest.TestCase):
                 )
             self.assertEqual(src_path.read_bytes(), src_before)
             self.assertFalse(alias_path.exists())
+
+    def test_common_prefix_byte_scoring_with_multibyte_first_token_and_partial_batch(self) -> None:
+        # "th" is merged first so the validation text starts with a 2-byte token.
+        tok = BPETokenizer([(ord("t"), ord("h"))])
+        val_text = "the quick brown fox"
+        raw_bytes = val_text.encode("utf-8")
+        bpe_tokens = tok.encode_array(val_text)
+        byte_lengths = tok.token_byte_lengths()
+        prefix_len = int(byte_lengths[int(bpe_tokens[0])])
+        self.assertEqual(prefix_len, 2)
+
+        bpe_ds = TokenDataset(bpe_tokens, context_length=4)
+        byte_ds = common_prefix_byte_dataset(raw_bytes, prefix_len, context_length=4)
+
+        bpe_model = GPT(
+            ModelConfig(
+                vocab_size=tok.vocab_size,
+                context_length=4,
+                embedding_dim=8,
+                num_heads=2,
+                num_layers=1,
+                feedforward_dim=16,
+            ),
+            seed=0,
+        )
+        byte_model = GPT(
+            ModelConfig(
+                vocab_size=256,
+                context_length=4,
+                embedding_dim=8,
+                num_heads=2,
+                num_layers=1,
+                feedforward_dim=16,
+            ),
+            seed=0,
+        )
+
+        # batch_size=3 yields a partial final batch and a trailing remainder chunk.
+        bpe_metrics = evaluate_metrics(
+            bpe_model, bpe_ds, batch_size=3, token_byte_lengths=byte_lengths
+        )
+        byte_metrics = evaluate_metrics(byte_model, byte_ds, batch_size=3)
+        self.assertEqual(bpe_metrics.predicted_bytes, len(raw_bytes) - prefix_len)
+        self.assertEqual(byte_metrics.predicted_bytes, len(raw_bytes) - prefix_len)
+        self.assertEqual(bpe_metrics.predicted_bytes, byte_metrics.predicted_bytes)
+
+    def test_bpe_checkpoint_api_self_contained_generation_and_mismatch_rejection(self) -> None:
+        tok_a = BPETokenizer([(ord("a"), ord("b")), (ord("c"), ord("d"))])
+        tok_b = BPETokenizer([(ord("a"), ord("c")), (ord("b"), ord("d"))])
+        self.assertEqual(tok_a.vocab_size, tok_b.vocab_size)
+        self.assertNotEqual(tok_a.sha256(), tok_b.sha256())
+
+        config = ModelConfig(
+            vocab_size=tok_a.vocab_size,
+            context_length=8,
+            embedding_dim=8,
+            num_heads=2,
+            num_layers=1,
+            feedforward_dim=16,
+        )
+        model = GPT(config, seed=0)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            train_path = root / "train.txt"
+            val_path = root / "val.txt"
+            tok_a_path = root / "tok_a.json"
+            tok_b_path = root / "tok_b.json"
+            weights_path = root / "weights.npz"
+            latest_path = root / "latest.npz"
+            best_path = root / "best.npz"
+            train_path.write_text("abcd efgh abcd efgh " * 4, encoding="utf-8")
+            val_path.write_text("abcd efgh abcd efgh", encoding="utf-8")
+            tok_a.save(tok_a_path)
+            tok_b.save(tok_b_path)
+
+            # Saving a non-byte model without a tokenizer must fail on both save paths.
+            with self.assertRaisesRegex(ValueError, "tokenizer is required"):
+                save_model(model, weights_path)
+            with self.assertRaisesRegex(ValueError, "tokenizer is required"):
+                save_training_checkpoint(
+                    model,
+                    AdamW(model.named_parameters()),
+                    latest_path,
+                    completed_steps=0,
+                    batch_size=2,
+                    data_sha256="a" * 64,
+                    rng=np.random.default_rng(0),
+                )
+
+            # Weights-only save embeds the tokenizer; load_model() still returns GPT.
+            save_model(model, weights_path, tokenizer=tok_a)
+            loaded_model = load_model(weights_path)
+            self.assertIsInstance(loaded_model, GPT)
+            loaded_m2, loaded_tok = load_model_with_tokenizer(weights_path)
+            self.assertIsInstance(loaded_tok, BPETokenizer)
+            self.assertEqual(loaded_tok.sha256(), tok_a.sha256())
+            self.assertEqual(loaded_m2.config, config)
+
+            # Train via CLI with BPE tokenizer and remove the external tokenizer file before resume.
+            with redirect_stdout(io.StringIO()):
+                train(
+                    self._base_save_best_args(
+                        train_path,
+                        val_path,
+                        latest_path,
+                        best_path,
+                        tokenizer=tok_a_path,
+                        checkpoint_every=2,
+                        steps=2,
+                    )
+                )
+            tok_a_path.unlink()
+
+            # Resuming with embedded tokenizer works; passing tok_b (same vocab size) is rejected.
+            with self.assertRaisesRegex(ValueError, "does not match checkpoint tokenizer"):
+                train(
+                    self._base_save_best_args(
+                        train_path,
+                        val_path,
+                        latest_path,
+                        best_path,
+                        tokenizer=tok_b_path,
+                        resume=latest_path,
+                        steps=4,
+                        batch_size=None,
+                        context=None,
+                        dim=None,
+                        heads=None,
+                        layers=None,
+                        hidden=None,
+                        lr=None,
+                        seed=None,
+                    )
+                )
+            with redirect_stdout(io.StringIO()):
+                train(
+                    self._base_save_best_args(
+                        train_path,
+                        val_path,
+                        latest_path,
+                        best_path,
+                        tokenizer=None,
+                        resume=latest_path,
+                        steps=4,
+                        batch_size=None,
+                        context=None,
+                        dim=None,
+                        heads=None,
+                        layers=None,
+                        hidden=None,
+                        lr=None,
+                        seed=None,
+                    )
+                )
+            resumed = load_training_checkpoint(latest_path)
+            self.assertEqual(resumed.completed_steps, 4)
+            self.assertIsInstance(resumed.tokenizer, BPETokenizer)
+            self.assertEqual(resumed.tokenizer.sha256(), tok_a.sha256())
+
+            # train-tokenizer CLI smoke check.
+            cli_tok_path = root / "cli_tok.json"
+            with redirect_stdout(io.StringIO()):
+                train_tokenizer(
+                    argparse.Namespace(data=train_path, vocab_size=260, output=cli_tok_path)
+                )
+            self.assertEqual(BPETokenizer.load(cli_tok_path).vocab_size, 260)
+
+            # Embedded BPE metadata missing or null sha256 must be rejected.
+            with np.load(weights_path, allow_pickle=False) as archive:
+                arrays = {k: archive[k] for k in archive.files}
+            for bad_case in ("missing", "null"):
+                bad_path = root / f"bad_sha_{bad_case}.npz"
+                meta = json.loads(arrays["metadata"].item())
+                if bad_case == "missing":
+                    meta["tokenizer"].pop("sha256")
+                else:
+                    meta["tokenizer"]["sha256"] = None
+                np.savez_compressed(bad_path, **dict(arrays, metadata=np.array(json.dumps(meta))))
+                with self.subTest(bad_sha=bad_case), self.assertRaisesRegex(ValueError, "checksum"):
+                    load_model_with_tokenizer(bad_path)
+
+            # Legacy model with fewer than 256 tokens is rejected by CLI generate.
+            small_path = root / "small.npz"
+            save_model(tiny_model(), small_path)
+            with self.assertRaisesRegex(ValueError, "vocabulary"):
+                infer(
+                    argparse.Namespace(
+                        model=small_path, prompt="a", tokens=1, temperature=0.0, top_k=None, seed=0
+                    )
+                )
 
 
 if __name__ == "__main__":
