@@ -9,6 +9,7 @@ from typing import Any
 
 import numpy as np
 
+from aklm.chat import DocumentIndex, run_chat_loop
 from aklm.checkpoint import (
     BestValidation,
     ForkMetadata,
@@ -421,6 +422,13 @@ def infer(args: argparse.Namespace) -> None:
     print(tokenizer.decode(tokens))
 
 
+def chat(args: argparse.Namespace) -> None:
+    if args.top_k <= 0:
+        raise ValueError("top-k must be positive.")
+    index = DocumentIndex.from_path(args.data)
+    run_chat_loop(index, top_k=args.top_k)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(prog="aklm")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -566,6 +574,19 @@ def main() -> None:
     )
     generation.add_argument("--seed", type=int, default=0)
     generation.set_defaults(handler=infer)
+
+    chat_cmd = commands.add_parser(
+        "chat",
+        help="Search a UTF-8 file interactively using keyword matching (no neural model)",
+    )
+    chat_cmd.add_argument("--data", type=Path, required=True)
+    chat_cmd.add_argument(
+        "--top-k",
+        type=int,
+        default=2,
+        help="Maximum number of potentially relevant passages to return (default: 2).",
+    )
+    chat_cmd.set_defaults(handler=chat)
     args = parser.parse_args()
     try:
         args.handler(args)

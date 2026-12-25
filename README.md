@@ -94,6 +94,17 @@ aklm train --data artifacts/holmes/train.txt \
   --save-best artifacts/holmes-bpe-512/best.npz
 ```
 
+For a local interactive file-search loop without loading a model checkpoint:
+
+```sh
+aklm chat --data examples/chat_notes.txt
+```
+
+`aklm chat` uses ordinary Python keyword matching rather than the neural model, labels
+results as "Potentially relevant passages" with exact 1-indexed line numbers, and says
+when nothing meets the search threshold. Keyword matching cannot verify whether a
+returned passage actually answers the question. Type `quit` or `exit` to leave.
+
 If NumPy is already installed, no package installation is necessary to run from source
 on Linux/macOS: prefix the above Python commands with `PYTHONPATH=src` and use
 `python -m aklm` instead of `aklm`.
