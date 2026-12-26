@@ -52,16 +52,23 @@ depends on which steps were evaluated: because resuming also evaluates `start_st
 uninterrupted run skipped and select a different best checkpoint while ending with
 identical final optimization state.
 
-`aklm train` saves a single version-2 checkpoint archive containing model weights,
-AdamW state, completed step count, batch size, training file SHA-256 checksum, and RNG
-state. `aklm generate` reads both version-1 (weights-only) and version-2 checkpoints.
+`aklm train` saves a single version-4 (`kind="training"`) checkpoint archive containing
+model weights, AdamW state, completed step count, batch size, raw training-file SHA-256
+checksum, RNG state, an explicit tokenizer descriptor, a bounded provenance record, and
+optional best-validation/fork metadata. Model-only saves use version-3 (`kind="weights"`).
+Legacy V1/V2 checkpoints remain readable (V1 for inference; V2 for inference, resume to
+a **distinct** `--output` path—rejecting relative, symlink, and hard-link aliases—and
+fork). For tokenizer-free (`type="none"`) archives, `load_model()` loads weights.
+For V4, `load_training_checkpoint()` also restores training state with `tokenizer=None`.
+Text generation and CLI training continuation require a usable tokenizer.
+`aklm generate` reads V1, V2, V3, and V4.
 Pass `--checkpoint-every N` to save atomically every `N` total steps (and always at
 the final step, without duplicating the write when the final step matches `N`). Pass
 `--resume PATH` with `--steps TOTAL` to continue training to a higher total step count;
 training data must match the checkpoint checksum, batch size/architecture/optimizer
 settings/RNG state are restored from the checkpoint, conflicting explicit overrides and
 `--seed` are rejected, and logging/validation flags remain configurable. Pass
-`--save-best PATH` with `--validation-data` to atomically save a resumable v2
+`--save-best PATH` with `--validation-data` to atomically save a resumable V4
 checkpoint whenever validation loss strictly improves (ties keep the earlier file).
 Fresh runs require an unused `--save-best` path; resumes with prior best metadata
 verify that the existing best file matches the resume checkpoint and validation text.
@@ -151,12 +158,17 @@ inference. NumPy supplies array operations, not the architecture or gradients.
 
 CPU NumPy is intended as a readable mathematical reference, not a modern
 large-scale training engine. Dense attention has quadratic context cost and
-generation recomputes the context each step. Version-1 checkpoints store model weights
-and configuration (with embedded tokenizer metadata when required for BPE models).
-Version-2 training checkpoints additionally store AdamW state, completed step count,
-batch size, raw training-file SHA-256 checksum, RNG state, and optional best-validation,
-fork, and BPE tokenizer metadata for exact resume and forking. Note a downgrade
-limitation: older byte-only builds must not resume BPE checkpoints.
+generation recomputes the context each step. New model-only saves use schema V3
+(`kind="weights"`) and new training saves use schema V4 (`kind="training"`), both with
+an explicit tokenizer descriptor (`byte`, `bpe`, or tokenizer-free `none`). V4 training
+checkpoints additionally store AdamW state, completed step count, batch size, raw
+training-file SHA-256 checksum, RNG state, a bounded provenance record, and optional
+best-validation/fork metadata. Legacy V1/V2 checkpoints remain readable (V2 resumes
+migrate to V4 at a distinct `--output` path, preserving the original archive).
+Historical V1/V2 BPE checkpoints can be silently misread by older byte-only binaries;
+V3/V4 archives trigger explicit unsupported-schema rejection in those binaries.
+Provenance describes trusted archives and provides no tamper protection or
+cross-platform reproducibility guarantee.
 
 The byte tokenizer is the default; an optional byte-level BPE tokenizer can be trained
 with `aklm train-tokenizer` and embedded directly in checkpoints for self-contained

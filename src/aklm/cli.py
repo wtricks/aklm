@@ -4,6 +4,8 @@ import argparse
 import hashlib
 import io
 import math
+import os
+import platform
 from pathlib import Path
 from typing import Any
 
@@ -11,12 +13,15 @@ import numpy as np
 
 from aklm.chat import DocumentIndex, run_chat_loop
 from aklm.checkpoint import (
+    LEGACY_TRAINING_SCHEMA_VERSION,
     BestValidation,
     ForkMetadata,
+    Provenance,
     TrainingCheckpoint,
     copy_file_atomically,
     load_model_with_tokenizer,
     load_training_checkpoint,
+    new_run_id,
     save_training_checkpoint,
 )
 from aklm.config import ModelConfig
@@ -47,13 +52,26 @@ def _check_resume_override(flag: str, provided: Any, expected: Any) -> None:
         raise ValueError(f"--{flag} ({provided}) does not match checkpoint value ({expected}).")
 
 
-def _check_no_path_alias(label_a: str, path_a: Path, label_b: str, path_b: Path) -> None:
+def _same_path_or_file(path_a: Path, path_b: Path) -> bool:
     if path_a.resolve() == path_b.resolve():
+        return True
+    try:
+        return path_a.exists() and path_b.exists() and os.path.samefile(path_a, path_b)
+    except OSError:
+        return False
+
+
+def _check_no_path_alias(label_a: str, path_a: Path, label_b: str, path_b: Path) -> None:
+    if _same_path_or_file(path_a, path_b):
         raise ValueError(f"--{label_a} and --{label_b} cannot refer to the same file.")
 
 
 def _optimizer_settings(optimizer: AdamW) -> tuple[float, float, float]:
     return (optimizer.learning_rate, optimizer.weight_decay, optimizer.max_grad_norm)
+
+
+def _optional_tokenizer_sha256(tokenizer: Tokenizer | None) -> str | None:
+    return None if tokenizer is None else tokenizer_sha256(tokenizer)
 
 
 def _load_and_validate_source(
@@ -70,12 +88,16 @@ def _load_and_validate_source(
             f"--seed cannot be specified when {mode}; RNG state is loaded from the checkpoint."
         )
     checkpoint = load_training_checkpoint(source_path)
+    if checkpoint.tokenizer is None:
+        raise ValueError("Tokenizer-free checkpoints cannot be resumed or forked via the CLI.")
     if checkpoint.data_sha256 != data_sha256:
         raise ValueError("Training data file has changed since the checkpoint was saved.")
     explicit_tokenizer: Path | None = getattr(args, "tokenizer", None)
     if explicit_tokenizer is not None:
         loaded_tok = BPETokenizer.load(explicit_tokenizer)
-        if tokenizer_sha256(loaded_tok) != tokenizer_sha256(checkpoint.tokenizer):
+        if _optional_tokenizer_sha256(loaded_tok) != _optional_tokenizer_sha256(
+            checkpoint.tokenizer
+        ):
             raise ValueError(
                 f"--tokenizer ({explicit_tokenizer}) does not match checkpoint tokenizer."
             )
@@ -133,7 +155,9 @@ def _validate_existing_best(
             mismatches.append("batch size")
         if existing_best.fork != checkpoint.fork:
             mismatches.append("fork metadata")
-        if tokenizer_sha256(existing_best.tokenizer) != tokenizer_sha256(checkpoint.tokenizer):
+        if _optional_tokenizer_sha256(existing_best.tokenizer) != _optional_tokenizer_sha256(
+            checkpoint.tokenizer
+        ):
             mismatches.append("tokenizer checksum")
         if _optimizer_settings(existing_best.optimizer) != _optimizer_settings(
             checkpoint.optimizer
@@ -169,7 +193,9 @@ def _validate_existing_best(
         mismatches.append("batch size")
     if existing_best.fork != checkpoint.fork:
         mismatches.append("fork metadata")
-    if tokenizer_sha256(existing_best.tokenizer) != tokenizer_sha256(checkpoint.tokenizer):
+    if _optional_tokenizer_sha256(existing_best.tokenizer) != _optional_tokenizer_sha256(
+        checkpoint.tokenizer
+    ):
         mismatches.append("tokenizer checksum")
     if _optimizer_settings(existing_best.optimizer) != _optimizer_settings(checkpoint.optimizer):
         mismatches.append("optimizer settings")
@@ -250,12 +276,27 @@ def train(args: argparse.Namespace) -> None:
     best_state: BestValidation | None = None
     fork_state: ForkMetadata | None = None
     copy_resume_to_best = False
-    tokenizer: Tokenizer
+    tokenizer: Tokenizer | None
+    source_sha256: str | None = None
+    source_schema_version: int | None = None
+    prov_run_id: str
+    prov_origin: str
+    prov_prior_run_id: str | None
+    prov_initial_seed: int | None
 
     if resume_path is not None:
+        source_sha256 = _file_sha256(resume_path)
         checkpoint = _load_and_validate_source(
             resume_path, args, data_sha256, allow_lr_override=False
         )
+        source_schema_version = checkpoint.schema_version
+        if checkpoint.schema_version == LEGACY_TRAINING_SCHEMA_VERSION and _same_path_or_file(
+            args.output, resume_path
+        ):
+            raise ValueError(
+                "Resuming a legacy V2 checkpoint into V4 requires a distinct --output path "
+                "to preserve the original archive."
+            )
         if save_best_path is not None and validation_sha256 is not None:
             best_state, copy_resume_to_best = _validate_existing_best(
                 checkpoint, resume_path, save_best_path, validation_sha256
@@ -268,6 +309,17 @@ def train(args: argparse.Namespace) -> None:
         rng = checkpoint.rng
         fork_state = checkpoint.fork
         start_step = checkpoint.completed_steps + 1
+        if checkpoint.schema_version == LEGACY_TRAINING_SCHEMA_VERSION:
+            prov_run_id = new_run_id()
+            prov_origin = "legacy_resume"
+            prov_prior_run_id = None
+            prov_initial_seed = None
+        else:
+            assert checkpoint.provenance is not None
+            prov_run_id = checkpoint.provenance.run_id
+            prov_origin = "resume"
+            prov_prior_run_id = checkpoint.provenance.prior_run_id
+            prov_initial_seed = checkpoint.provenance.initial_seed
     elif fork_path is not None:
         if args.output.exists():
             raise ValueError(
@@ -277,6 +329,7 @@ def train(args: argparse.Namespace) -> None:
             raise ValueError(f"--save-best destination already exists: {save_best_path}")
         source_sha256 = _file_sha256(fork_path)
         checkpoint = _load_and_validate_source(fork_path, args, data_sha256, allow_lr_override=True)
+        source_schema_version = checkpoint.schema_version
         source_lr = checkpoint.optimizer.learning_rate
         new_lr = source_lr if args.lr is None else float(args.lr)
         model = checkpoint.model
@@ -294,6 +347,14 @@ def train(args: argparse.Namespace) -> None:
             learning_rate=new_lr,
         )
         start_step = checkpoint.completed_steps + 1
+        prov_run_id = new_run_id()
+        prov_origin = "fork"
+        prov_prior_run_id = (
+            checkpoint.provenance.run_id if checkpoint.provenance is not None else None
+        )
+        prov_initial_seed = (
+            checkpoint.provenance.initial_seed if checkpoint.provenance is not None else None
+        )
     else:
         if save_best_path is not None and save_best_path.exists():
             raise ValueError(f"--save-best destination already exists: {save_best_path}")
@@ -320,6 +381,10 @@ def train(args: argparse.Namespace) -> None:
         optimizer = AdamW(model.named_parameters(), learning_rate=lr)
         rng = np.random.default_rng(seed)
         start_step = 1
+        prov_run_id = new_run_id()
+        prov_origin = "fresh"
+        prov_prior_run_id = None
+        prov_initial_seed = seed
 
     dataset = TokenDataset(tokenizer.encode_array(data), context_length)
     if dataset.tokens.size <= context_length:
@@ -331,8 +396,54 @@ def train(args: argparse.Namespace) -> None:
         validation_dataset = TokenDataset(tokenizer.encode_array(validation_text), context_length)
         eval_every = args.log_every if args.eval_every is None else args.eval_every
 
+    py_version = platform.python_version()
+    np_version = np.__version__
+    invocation_provenance = Provenance(
+        run_id=prov_run_id,
+        origin=prov_origin,
+        prior_run_id=prov_prior_run_id,
+        source_sha256=source_sha256,
+        initial_seed=prov_initial_seed,
+        invocation_start_step=start_step,
+        invocation_target_steps=args.steps,
+        eval_enabled=validation_dataset is not None,
+        eval_every=eval_every,
+        validation_sha256=validation_sha256,
+        python_version=py_version,
+        numpy_version=np_version,
+    )
+
     if copy_resume_to_best and resume_path is not None and save_best_path is not None:
-        copy_file_atomically(resume_path, save_best_path)
+        if source_schema_version == LEGACY_TRAINING_SCHEMA_VERSION:
+            recovery_provenance = Provenance(
+                run_id=prov_run_id,
+                origin="legacy_resume",
+                prior_run_id=None,
+                source_sha256=source_sha256,
+                initial_seed=None,
+                invocation_start_step=None,
+                invocation_target_steps=None,
+                eval_enabled=None,
+                eval_every=None,
+                validation_sha256=None,
+                python_version=py_version,
+                numpy_version=np_version,
+            )
+            save_training_checkpoint(
+                model,
+                optimizer,
+                save_best_path,
+                completed_steps=start_step - 1,
+                batch_size=batch_size,
+                data_sha256=data_sha256,
+                rng=rng,
+                best=best_state,
+                fork=fork_state,
+                tokenizer=tokenizer,
+                provenance=recovery_provenance,
+            )
+        else:
+            copy_file_atomically(resume_path, save_best_path)
 
     byte_lengths = tokenizer.token_byte_lengths() if isinstance(tokenizer, BPETokenizer) else None
     trainer = Trainer(model, optimizer)
@@ -390,6 +501,7 @@ def train(args: argparse.Namespace) -> None:
                 best=best_state,
                 fork=fork_state,
                 tokenizer=tokenizer,
+                provenance=invocation_provenance,
             )
             print(f"Saved best model: {save_best_path} (step={step}, val_loss={val_loss:.4f})")
         if step == args.steps or (checkpoint_every is not None and step % checkpoint_every == 0):
@@ -404,6 +516,7 @@ def train(args: argparse.Namespace) -> None:
                 best=best_state if save_best_path is not None else None,
                 fork=fork_state,
                 tokenizer=tokenizer,
+                provenance=invocation_provenance,
             )
     print(f"Saved model: {args.output}")
 
@@ -457,8 +570,9 @@ def main() -> None:
         type=Path,
         default=None,
         help=(
-            "Resume from a v2 training checkpoint. --steps is the target total step count, "
-            "and training data must match the checkpoint checksum."
+            "Resume from a V2 or V4 training checkpoint with a usable tokenizer (writes V4; "
+            "legacy V2 requires a distinct --output path, rejecting aliases and hard links). "
+            "--steps is the target total step count, and training data must match the checksum."
         ),
     )
     training.add_argument(
@@ -466,8 +580,8 @@ def main() -> None:
         type=Path,
         default=None,
         help=(
-            "Fork a new run from a v2 training checkpoint (mutually exclusive with --resume; "
-            "only --lr may change, and --output/--save-best must be new paths)."
+            "Fork a new V4 run from a V2 or V4 training checkpoint (mutually exclusive with "
+            "--resume; only --lr may change, and --output/--save-best must be new paths)."
         ),
     )
     training.add_argument(
@@ -481,7 +595,7 @@ def main() -> None:
         type=Path,
         default=None,
         help=(
-            "Save a resumable v2 checkpoint whenever validation loss strictly improves "
+            "Save a resumable V4 checkpoint whenever validation loss strictly improves "
             "(requires --validation-data; keeps earlier checkpoint on ties)."
         ),
     )

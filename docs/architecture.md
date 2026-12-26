@@ -50,11 +50,12 @@ backward, but not by another training forward.
 
 All random initialization, batch sampling and generation accept deterministic
 seeds. Exact cross-platform numerical results are not guaranteed across
-different NumPy/BLAS implementations. Checkpoints store named arrays and the
-validated model configuration, with a schema version (`1` for weights-only, `2`
-for resumable training state) and without pickle. Load only trusted checkpoint
-files: there is no resource-limit protection against extremely large or
-intentionally malformed archives.
+different NumPy/BLAS implementations. Current writers produce schema V3
+(`kind="weights"`) for model-only saves and schema V4 (`kind="training"`) for
+resumable training checkpoints, both with an explicit tokenizer descriptor and
+without pickle. Legacy V1/V2 archives remain readable for compatibility. Load
+only trusted checkpoint files: there is no resource-limit protection against
+extremely large or intentionally malformed archives.
 
 ### Optimization-state vs. best-checkpoint reproducibility
 
@@ -71,29 +72,67 @@ intentionally malformed archives.
   uninterrupted run and select a different best checkpoint even though its final
   optimization state matches bit-for-bit.
 
-### Checkpoint provenance and downgrade compatibility limitations (no schema change yet)
+### Checkpoint schema compatibility matrix
+
+| Version | Archive kind | Reader behavior | Writer behavior |
+|---|---|---|---|
+| V1 | Legacy weights | Load for inference | Read only |
+| V2 | Legacy training | Load for inference, resume (distinct `--output`), or fork | Read only |
+| V3 | `weights` | Load for inference | All new model-only saves |
+| V4 | `training` | Load for inference, resume (in-place allowed), or fork | All new training, periodic, final, and best saves |
+
+In V3 and V4, `metadata["tokenizer"]` is mandatory and represents byte
+(`{"type": "byte", "vocab_size": 256}`), BPE (`{"type": "bpe", "vocab_size": ..., "merges": [...], "sha256": "..."}`,
+including zero-merge BPE with 256 IDs), and tokenizer-free small-vocabulary
+models (`{"type": "none", "vocab_size": 1..256}`) distinctly. Tokenizer-free
+archives support weight loading through `load_model()`. For tokenizer-free V4
+archives, `load_training_checkpoint()` also restores training state with
+`tokenizer=None`. Text generation and CLI training continuation require a usable
+tokenizer. Legacy V1/V2 byte
+archives without `tokenizer` remain readable; missing tokenizer metadata when
+`vocab_size > 256` is rejected.
+
+V2 resume into V4 requires a distinct `--output` path and rejects same-path,
+relative, symlink, and hard-link aliases (via resolved path and
+`os.path.samefile`) before any write or best-file copy. V4 in-place resume
+remains supported.
+
+### V4 bounded provenance contract
+
+V4 archives require `metadata["provenance"]` with these exact keys (no extras
+or missing fields):
+
+| Field | Type / Nullability | Rules |
+|---|---|---|
+| `run_id` | non-empty `str` | UUIDv4 hex generated independently of training/sampling RNGs; retained on V4 resume, new on fresh/fork/legacy V2 resume |
+| `origin` | `str` | One of `"fresh"`, `"resume"`, `"fork"`, `"legacy_resume"`, `"unknown"` |
+| `prior_run_id` | `str \| null` | Non-empty if present; `null` for `fresh`, unknown legacy history, or direct API saves |
+| `source_sha256` | 64-char hex `str \| null` | Immediate source archive SHA-256 hashed before any in-place write; `null` for `fresh`; required for `resume`/`fork`/`legacy_resume`. On a new fork it matches `fork.source_sha256`; on a later V4 resume of that fork it identifies the immediate resume archive and may differ from `fork.source_sha256` |
+| `initial_seed` | exact `int \| null` | Initial seed when known; `null` for legacy V2 resume or direct API saves (booleans rejected) |
+| `invocation_start_step` | exact `int \| null` | `1 <= start <= completed_steps` when known |
+| `invocation_target_steps` | exact `int \| null` | `>= completed_steps` and `>= invocation_start_step` when known |
+| `eval_enabled` | `bool \| null` | `true` / `false` for CLI runs; `null` when unknown in direct API saves |
+| `eval_every` | exact `int \| null` | Positive integer iff `eval_enabled` is `true`; otherwise `null` |
+| `validation_sha256` | 64-char hex `str \| null` | Raw validation-file SHA-256 iff `eval_enabled` is `true`; otherwise `null` |
+| `python_version` | non-empty `str` | `platform.python_version()` |
+| `numpy_version` | non-empty `str` | `numpy.__version__` |
+
+Provenance describes **trusted** archives only: it provides no cryptographic
+tamper protection and no cross-platform bit-exactness guarantee. Historical
+V1/V2 BPE archives carry downgrade risk because older byte-only binaries may
+silently accept them; V3/V4 archives explicitly fail schema validation in those
+binaries.
+
+### Known caveats
 
 1. `data_sha256` and `validation_sha256` hash raw file bytes, whereas UTF-8
-   decoding normalizes line endings (`\r\n`/`\r` → `\n`). Identical text stored
-   with different line endings produces matching tokens but different checksums.
+   decoding normalizes line endings (`\r\n`/`\r` → `\n`).
 2. Identical-content rejection catches the same file path, byte-for-byte copies,
    and newline-normalized copies, but does **not** detect partial dataset overlap
    between training and validation files.
-3. `fork.source_path` records the literal CLI path string, which can become
-   stale after moving or renaming files (though `fork.source_sha256` pins exact
-   bytes).
-4. `fork` stores only the immediate parent checkpoint; multi-hop lineage
-   requires retaining and inspecting intermediate checkpoints.
-5. `training` metadata omits `initial_seed`, `eval_every`, `log_every`, and
-   runtime versions (Python, NumPy, Git commit).
-6. **Downgrade compatibility:** Older byte-only implementations of AKLM do not
-   understand embedded BPE tokenizer metadata and must **not** resume BPE
-   checkpoints. Schema compatibility/versioning for BPE checkpoints is
-   prioritized for milestone M1b.
-
-A future schema revision (reviewed before implementation) could add an optional
-`provenance` record carrying `run_id`, `normalized_data_sha256`, `initial_seed`,
-`eval_schedule`, runtime versions, and a bounded parent-lineage list.
+3. `fork.source_path` is a location hint; relocating checkpoints remains supported
+   because `source_sha256` pins exact bytes.
+4. `fork` stores only the immediate parent checkpoint (1 hop).
 
 ### Neural model vs. keyword retrieval
 

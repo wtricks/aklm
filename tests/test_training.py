@@ -1931,7 +1931,7 @@ class TrainingTests(unittest.TestCase):
             # Legacy model with fewer than 256 tokens is rejected by CLI generate.
             small_path = root / "small.npz"
             save_model(tiny_model(), small_path)
-            with self.assertRaisesRegex(ValueError, "vocabulary"):
+            with self.assertRaisesRegex(ValueError, "tokenizer-free|vocabulary"):
                 infer(
                     argparse.Namespace(
                         model=small_path, prompt="a", tokens=1, temperature=0.0, top_k=None, seed=0
