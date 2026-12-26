@@ -2074,6 +2074,138 @@ class TrainingTests(unittest.TestCase):
         generated_text = tokenizer.decode(out_ids)
         self.assertTrue(generated_text.startswith(ref_prefix))
 
+    def test_rejects_identical_training_and_validation_data_copies(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            train_path = root / "train.txt"
+            copy_path = root / "val_copy.txt"
+            crlf_copy_path = root / "val_crlf_copy.txt"
+            out_path = root / "out.npz"
+            best_path = root / "best.npz"
+            content = "abcdefghijklmnopqrstuvwxyz0123456789\n" * 2
+            train_path.write_bytes(content.encode("utf-8"))
+            copy_path.write_bytes(content.encode("utf-8"))
+            crlf_copy_path.write_bytes(content.replace("\n", "\r\n").encode("utf-8"))
+
+            for label, val_path in (
+                ("same_path", train_path),
+                ("byte_copy", copy_path),
+                ("crlf_copy", crlf_copy_path),
+            ):
+                with (
+                    self.subTest(case=label),
+                    self.assertRaisesRegex(ValueError, "must differ|same file"),
+                ):
+                    train(
+                        self._base_save_best_args(
+                            train_path,
+                            val_path,
+                            out_path,
+                            best_path,
+                            checkpoint_every=2,
+                            steps=2,
+                        )
+                    )
+                self.assertFalse(out_path.exists())
+                self.assertFalse(best_path.exists())
+
+    def test_uninterrupted_vs_resumed_with_validation_enabled(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            train_path = root / "train.txt"
+            val_path = root / "val.txt"
+            full_out = root / "full_latest.npz"
+            full_best = root / "full_best.npz"
+            res_out = root / "res_latest.npz"
+            res_best = root / "res_best.npz"
+            train_path.write_text("abcdefghijklmnopqrstuvwxyz0123456789" * 3, encoding="utf-8")
+            val_path.write_text("zyxwvutsrqponmlkjihgfedcba9876543210", encoding="utf-8")
+
+            common = {
+                "batch_size": 5,
+                "context": 8,
+                "dim": 8,
+                "heads": 2,
+                "layers": 1,
+                "hidden": 16,
+                "lr": 0.003,
+                "eval_every": 3,
+                "log_every": 3,
+            }
+            with redirect_stdout(io.StringIO()):
+                train(
+                    self._base_save_best_args(
+                        train_path,
+                        val_path,
+                        full_out,
+                        full_best,
+                        steps=10,
+                        checkpoint_every=5,
+                        seed=41,
+                        **common,
+                    )
+                )
+                train(
+                    self._base_save_best_args(
+                        train_path,
+                        val_path,
+                        res_out,
+                        res_best,
+                        steps=4,
+                        checkpoint_every=4,
+                        seed=41,
+                        **common,
+                    )
+                )
+                train(
+                    self._base_save_best_args(
+                        train_path,
+                        val_path,
+                        res_out,
+                        res_best,
+                        resume=res_out,
+                        steps=10,
+                        checkpoint_every=5,
+                        eval_every=3,
+                        log_every=3,
+                        batch_size=None,
+                        context=None,
+                        dim=None,
+                        heads=None,
+                        layers=None,
+                        hidden=None,
+                        lr=None,
+                        seed=None,
+                    )
+                )
+
+            full_ckpt = load_training_checkpoint(full_out)
+            res_ckpt = load_training_checkpoint(res_out)
+            self.assertEqual(full_ckpt.completed_steps, 10)
+            self.assertEqual(res_ckpt.completed_steps, 10)
+            self.assertEqual(full_ckpt.optimizer.steps, 10)
+            self.assertEqual(res_ckpt.optimizer.steps, 10)
+            self.assertEqual(full_ckpt.rng.bit_generator.state, res_ckpt.rng.bit_generator.state)
+            for (_, p_full), (_, p_res) in zip(
+                full_ckpt.model.named_parameters(),
+                res_ckpt.model.named_parameters(),
+                strict=True,
+            ):
+                np.testing.assert_array_equal(p_full.value, p_res.value)
+            for m_full, m_res in zip(
+                full_ckpt.optimizer._first, res_ckpt.optimizer._first, strict=True
+            ):
+                np.testing.assert_array_equal(m_full, m_res)
+            for v_full, v_res in zip(
+                full_ckpt.optimizer._second, res_ckpt.optimizer._second, strict=True
+            ):
+                np.testing.assert_array_equal(v_full, v_res)
+            # Both runs tracked best checkpoints on the same validation file.
+            assert full_ckpt.best is not None and res_ckpt.best is not None
+            self.assertEqual(full_ckpt.best.validation_sha256, res_ckpt.best.validation_sha256)
+            self.assertTrue(full_best.exists())
+            self.assertTrue(res_best.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

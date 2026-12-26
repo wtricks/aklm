@@ -37,10 +37,20 @@ to the last `N` tokens (`1` through the model's context length; defaults to full
 while still returning the full original prompt followed by the generated tokens.
 
 Use `--validation-data` to evaluate a separate UTF-8 text file containing at least two
-bytes. Validation runs on the first and last steps and every `--eval-every` steps in
-between; the interval defaults to `--log-every`. `loss` measures the training batch
-before the optimizer update, and `val_loss` measures the mean loss per predicted byte
-across the validation file after the update.
+bytes (identical training and validation data, including identical or newline-equivalent
+file copies, are rejected; partial dataset overlap is not detected). Validation runs on
+the first and last steps and every `--eval-every` steps in between; the interval
+defaults to `--log-every`. `loss` measures the training batch before the optimizer
+update, `val_loss` measures the mean cross-entropy (in nats) per predicted token after
+the update, and `val_bpb` measures bits per predicted byte.
+
+For a fixed seed, data, settings, and NumPy/BLAS environment, **optimization state**
+(weights, AdamW moments, step count, and RNG state) is reproducible across uninterrupted
+and resumed runs regardless of validation/logging intervals. **Best-checkpoint selection**
+depends on which steps were evaluated: because resuming also evaluates `start_step`
+(the first step after the checkpoint), a resumed run may evaluate an extra step that an
+uninterrupted run skipped and select a different best checkpoint while ending with
+identical final optimization state.
 
 `aklm train` saves a single version-2 checkpoint archive containing model weights,
 AdamW state, completed step count, batch size, training file SHA-256 checksum, and RNG
@@ -116,10 +126,11 @@ src/aklm/
   config.py           Validated architecture settings
   nn/                 Parameters, matrix primitives, normalization, loss
   model/              Attention, Transformer blocks, GPT composition
-  tokenization/       UTF-8 byte tokenizer
-  training/           Datasets, AdamW optimizer, trainer
+  tokenization/       UTF-8 byte tokenizer (default) and optional byte-level BPE
+  training/           Datasets, evaluation metrics, AdamW optimizer, trainer
   generation.py       Autoregressive generation and sampling
-  checkpoint.py       Versioned model serialization
+  checkpoint.py       Versioned model and resumable training checkpoints
+  chat.py             Local keyword-retrieval chat loop (no neural model)
   cli.py              Command-line interface and input validation
 tests/                Unit, numerical-gradient, and integration tests
 docs/                 Architecture and roadmap
@@ -140,10 +151,19 @@ inference. NumPy supplies array operations, not the architecture or gradients.
 
 CPU NumPy is intended as a readable mathematical reference, not a modern
 large-scale training engine. Dense attention has quadratic context cost and
-generation recomputes the context each step. The checkpoint saves model weights and
-configuration, not optimizer state; training cannot yet resume exactly.
-The byte tokenizer can emit invalid UTF-8 during sampling; decoding replaces invalid
-sequences. The CLI supports only UTF-8 byte-token models.
+generation recomputes the context each step. Version-1 checkpoints store model weights
+and configuration (with embedded tokenizer metadata when required for BPE models).
+Version-2 training checkpoints additionally store AdamW state, completed step count,
+batch size, raw training-file SHA-256 checksum, RNG state, and optional best-validation,
+fork, and BPE tokenizer metadata for exact resume and forking. Note a downgrade
+limitation: older byte-only builds must not resume BPE checkpoints.
+
+The byte tokenizer is the default; an optional byte-level BPE tokenizer can be trained
+with `aklm train-tokenizer` and embedded directly in checkpoints for self-contained
+generation, resume, and fork. Both tokenizers can emit invalid UTF-8 during sampling;
+decoding replaces invalid sequences. `aklm chat` is a separate pure-Python keyword
+retrieval utility and does not invoke the neural language model or verify whether a
+returned passage answers the question.
 
 No license has been selected yet. See [architecture](docs/architecture.md) and
 [roadmap](docs/roadmap.md).

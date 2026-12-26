@@ -244,6 +244,8 @@ def train(args: argparse.Namespace) -> None:
     validation_sha256: str | None = None
     if args.validation_data is not None:
         validation_text, validation_sha256 = _read_text_and_sha256(args.validation_data)
+        if validation_sha256 == data_sha256 or validation_text == data:
+            raise ValueError("Validation data must differ from training data.")
 
     best_state: BestValidation | None = None
     fork_state: ForkMetadata | None = None
